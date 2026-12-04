@@ -51,8 +51,25 @@ def vram_mark(inferred_by: object) -> str:
 
 
 def vram_label(g: ProcGpu) -> str:
-    """Measured size; '*' / '?' when the size is exact but which local process owns it is inferred."""
-    return "n/a" if g.shown_vram is None else gb(g.shown_vram) + vram_mark(g.inferred_by)
+    """Measured size; '*' / '?' when the size is exact but which local process owns it is inferred;
+    '~' before an estimate (CPU-mapped DRM bytes where the driver has no fdinfo)."""
+    if g.shown_vram is None:
+        return "~" + gb(g.mapped_estimate) if g.mapped_estimate is not None else "n/a"
+    return gb(g.shown_vram) + vram_mark(g.inferred_by)
+
+
+# Platform GPUs (unified system memory, no PCIe bus): PCIe, video/memory clocks, P-states, power limits and a
+# separate "shared" bucket don't exist, so those fields are left out instead of shown as N/A.
+PLATFORM_SOURCES = ("Asahi DRM", "Mali DRM")
+
+
+def unified_platform(s: Snapshot) -> bool:
+    return s.backend == "drm" and s.nv is not None and s.nv.source in PLATFORM_SOURCES
+
+
+MAPPED_NOTE = ("~ estimate: the GPU buffers this process has mapped for CPU access (/proc/<pid>/maps), because the "
+               "driver publishes no per-process memory. Unmapped buffers are missing and shared buffers can appear "
+               "under several processes, so these are never added up.")
 
 
 def wddm_fallback_note(g: ProcGpu) -> str:
@@ -92,8 +109,8 @@ DRM_NOTES = {
     "primary": ("VRAM n/a: this process opened the GPU through /dev/dri/card*, which root-owned services such as "
                 "logind may also hold where a normal user can't see them; run as root to check."),
     "incomplete": "VRAM and GPU% n/a: some of this process's file descriptors or fdinfo couldn't be read.",
-    "no_fdinfo": ("VRAM and GPU% n/a: this process holds the GPU, but its driver (asahi) publishes no DRM fdinfo, "
-                  "so its memory and engine time can't be read."),
+    "no_fdinfo": ("GPU% n/a and memory not measured: this process holds the GPU, but its driver (asahi) publishes "
+                  "no DRM fdinfo, so its memory and engine time can't be read."),
     "partial_scan": ("VRAM and GPU% n/a this refresh: the scan budget ran out before every process's fds were "
                      "listed, so another holder of this DRM client can't be ruled out."),
 }
@@ -178,6 +195,9 @@ def to_dict(s: Snapshot) -> dict:
             "gtt_resident_bytes": (int(p.gpu.resident_gtt) if s.backend == "drm" and not p.host
                                    and p.gpu.resident_gtt is not None else None),
             "vram_unattributed_reason": p.gpu.drm_reason or None if s.backend == "drm" and not p.host else None,
+            # An estimate, not attributed bytes: never summed (see MAPPED_NOTE).
+            "vram_mapped_estimate_bytes": (int(p.gpu.mapped_estimate) if s.backend == "drm" and not p.host
+                                           and p.gpu.mapped_estimate is not None else None),
             "shared_bytes": int(p.gpu.shared) if has_shared_counters(s, p) else None,
             "wddm_dedicated_usage_bytes": (int(p.gpu.wddm_dedicated_usage)
                                            if p.gpu.wddm_dedicated_usage is not None else None),
@@ -238,6 +258,15 @@ def to_dict(s: Snapshot) -> dict:
     }
 
 
+def platform_device_line(nv) -> str:
+    """GPU load, temperature, power and clock: the fields a platform GPU has, unknown ones as N/A."""
+    clock = f"{format_metric(nv.sm_clock)}/{format_metric(nv.sm_clock_max)} MHz"
+    if nv.sm_clock is None and nv.sm_clock_max is not None:
+        clock = f"max {nv.sm_clock_max} MHz"
+    return (f"GPU {format_metric(nv.util_gpu, unit='%')}  {format_metric(nv.temp, '.0f', unit='C')}  "
+            f"{format_metric(nv.power_w, '.1f')} W  clock {clock}")
+
+
 def to_text(s: Snapshot, limit: int = 30) -> str:
     out = []
     nv = s.nv
@@ -257,8 +286,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         out.append(f"{name}{info}  {nv.driver_model if nv else ''}")
         used = gb(s.vram_used) if s.vram_used is not None else "N/A"
         shared = gb(s.shared_used) if s.shared_used is not None else "N/A"
-        memory = f"VRAM {used} / {vram_total_label(s)}"
-        if s.backend in ("wddm", "drm") or s.host_data:
+        memory = f"{'GPU mem' if unified_platform(s) else 'VRAM'} {used} / {vram_total_label(s)}"
+        if (s.backend in ("wddm", "drm") or s.host_data) and not unified_platform(s):
             memory += f"   shared (in system RAM) {shared}"
         out.append(memory)
     if s.backend == "wsl":
@@ -269,6 +298,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         out.append(s.counter_status)
     if nv and nv.source == "Windows WDDM":
         out.append(f"GPU {format_metric(nv.util_gpu, unit='%')}  ({WDDM_DEVICE_NOTE})")
+    elif nv and unified_platform(s):
+        out.append(platform_device_line(nv))
     elif nv and s.backend != "metal":
         rx = nv.pcie_rx_kbs / 1024 if nv.pcie_rx_kbs is not None else None
         tx = nv.pcie_tx_kbs / 1024 if nv.pcie_tx_kbs is not None else None
@@ -295,7 +326,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         wddm = has_wddm_counters(s, p)
         shared = gb(p.gpu.shared) if has_shared_counters(s, p) and p.gpu.shared >= 1 << 20 else ""
         paged = gb(p.gpu.paged_out) if wddm and p.gpu.paged_out >= 1 << 20 else ""
-        if (wddm or (s.backend == "drm" and not p.host)) and "shared" not in p.gpu.available:
+        if (wddm or (s.backend == "drm" and not p.host)) and "shared" not in p.gpu.available and not unified_platform(s):
             shared = "N/A"
         if wddm and not p.gpu.paged_available:
             paged = "N/A"
@@ -307,6 +338,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                    f"{paged:>8} {pct:>5}  {p.inside}")
     if any(p.gpu.inferred_by == "consistent" for p in shown):
         out.append(INFERRED_NOTE)
+    if any(p.gpu.mapped_estimate is not None and p.gpu.shown_vram is None for p in shown):
+        out.append(MAPPED_NOTE)
     if any(p.gpu.inferred_by == "order" for p in shown):
         out.append(ORDER_NOTE)
     if s.backend == "nvml":

@@ -376,6 +376,19 @@ class DisplayTests(unittest.TestCase):
                       vram_inferred_by="consistent")
         self.assertTrue(process_rows(snap(processes=[agreed]))[0][0][3].endswith("*"))
 
+    def test_mapped_estimate_is_marked_and_not_added_to_the_device_total(self):
+        holder = proc(name="niri", vram=None, vram_attributed=False, vram_mapped_estimate_bytes=3 * GiB,
+                      vram_unattributed_reason="no_fdinfo")
+        body = snap(backend="drm", processes=[holder])
+        body["attributed"] = None
+        self.assertEqual(process_rows(body)[0][0][3], "~3.00 GB")
+        text = describe(_view(), Playback(1, [1.0], timed=False), body)
+        self.assertIn("~ estimate", text)
+        self.assertIn("attributed n/a", text)
+        self.assertNotIn("15.00 GB", text)
+        measured = proc(vram=GiB, vram_mapped_estimate_bytes=3 * GiB)  # a measurement wins over the estimate
+        self.assertEqual(process_rows(snap(processes=[measured]))[0][0][3], "1.00 GB")
+
     def test_windows_fallback_values_remain_labeled_in_replay(self):
         row = proc(vram=None, vram_attributed=False, shared_bytes=None,
                    wddm_dedicated_usage_bytes=512 * (1 << 20), wddm_shared_usage_bytes=0)

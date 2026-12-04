@@ -292,18 +292,30 @@ like Mali, and named from the devicetree (for example `Apple M2 GPU (G14G, asahi
 controller (`apple-drm`) is a separate DRM device and is not listed as a GPU. No vendor library is needed.
 
 The `asahi` driver publishes no DRM fdinfo today: `/proc/<pid>/fdinfo/<fd>` for its render node has
-no `drm-*` fields. So gputaskman lists every inspectable process that holds the GPU's nodes, but
-its VRAM and GPU% are `n/a` with the reason `no_fdinfo` (`vram_unattributed_reason` and
-`engine_unavailable_reason` in JSON), never 0. Device-wide memory, load, temperature and clocks are
-unavailable too; the GPU shares system RAM, which is not counted as GPU capacity. If a future kernel
-prints the standard `drm-resident-memory`/`drm-shared-memory`/`drm-engine-*` fields, they are read
-the same way as Mali's (covered by synthetic tests only).
+no `drm-*` fields. So gputaskman lists every inspectable process that holds the GPU's nodes with
+the reason `no_fdinfo` (`vram_unattributed_reason` and `engine_unavailable_reason` in JSON). Their
+GPU% is `n/a`. Their memory column shows a `~` **estimate**: the size of the GPU's DRM node mappings
+in `/proc/<pid>/maps` (buffers the process mapped for CPU access; JSON `vram_mapped_estimate_bytes`).
+Unmapped buffers are missing and shared buffers can appear under several processes, so the estimate
+is never summed, sorted on or used for model budgets, and a process with nothing mapped shows `n/a`.
+Device-wide memory and load are unknown; the GPU shares system RAM, which is not counted as GPU capacity.
+The clock line shows the maximum from the devicetree's operating points (a static value; the current
+clock is not exposed). Temperature and power are read from `macsmc_hwmon` sensors labelled
+`GPU Temperature*` / `GPU Power` when the devicetree exports them (stock kernels don't yet).
+For platform GPUs (Asahi and Mali), PCIe, video/memory clocks, P-states, power limits and the
+separate Shared/Paged columns don't apply and are left out instead of shown as N/A.
+If a future kernel prints the standard `drm-resident-memory`/`drm-shared-memory`/`drm-engine-*`
+fields, they replace the estimate and are read the same way as Mali's (covered by synthetic tests only).
 
 Validated on an Apple MacBook Air (M2, 2022; AGX G14G, `apple,agx-t8112`) running kernel
 `7.2.15+2-asahi_1` with the niri compositor: `--list-gpus` shows the GPU, the processes listed match
 the holders of `/dev/dri/renderD128` and `/dev/dri/card1` found in `/proc/*/fd`, and a process that
-opens the render node appears with `no_fdinfo` and disappears after closing it. Other Apple SoCs
-(M1, M1/M2 Pro/Max/Ultra) are not validated.
+opens the render node appears with `no_fdinfo` and disappears after closing it. On the same machine the
+contributor saw `~` estimates (niri ~14 MB, a Chromium GPU process ~94 MB, holders with nothing mapped as `n/a`)
+and `clock max 1398 MHz`; there is no per-process ground truth to check the estimate against. That machine's
+devicetree exports no SMC GPU sensors, so temperature and power read N/A there: the `macsmc_hwmon` lookup is
+covered by synthetic tests only. The scan budget and per-process cache for the `maps` reads were added after
+that run and are not yet re-validated on hardware. Other Apple SoCs (M1, M1/M2 Pro/Max/Ultra) are not validated.
 
 **AMD GPUs on native Linux** (the `amdgpu` driver) need no ROCm, AMD SMI, or extra package: the
 kernel already exposes what's needed.
@@ -1317,6 +1329,8 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Foundry Local `/models/loaded` | 7.37 ms median, 15.93 ms max in 10 warm reads; first read 9.04 ms (Windows 11 ARM64 build 28000.3231, Snapdragon X2 Elite / Adreno X2-85, driver 32.0.163.2, Foundry Local 0.14.0 with Phi-3.5-mini loaded) | One GET to the daemon's own listener, 0.5 s timeout and 4 MiB response cap; success cached 3 s, misses/401 cached 30 s. No redirects, catalog requests or inference |
 | `psutil.open_files()` | 0.6-2.5 s per process | Never |
 | AMD, Intel, and Mali on Linux: DRM fdinfo scan (`readlink` every fd, read fdinfo of `/dev/dri` ones) | ~9 ms for ~8,000 fds (AMD, Linux desktop; Intel and Mali not measured) | Every refresh, only when a DRM card is shown; listing fds is bounded to 50 ms in the TUI and resumes next refresh, known GPU fds are still read |
+| Asahi on Linux: `/proc/<pid>/maps` of GPU holders (mapped-memory estimate) | 3.5 ms per refresh for 6 GPU-holding processes, ~3,100 map lines (M2 MacBook Air, kernel 7.2.15+2-asahi_1, 20 reads; measured before the budget was added) | Only for processes holding the Asahi GPU's DRM nodes while the driver has no fdinfo; reads map metadata, never process memory. Bounded to 20 ms per refresh in the TUI (never-read and longest-unread processes first; a process not re-read keeps its last estimate while its pid and start time match); one-shot output reads every holder |
+| Asahi on Linux: SMC GPU temperature/power (`macsmc_hwmon` labels) | 2.2 ms per refresh (same machine, 50 reads; its devicetree exports no GPU sensors, so this is the lookup that finds none) | Every refresh while the Asahi GPU is shown; label lookup only |
 | AMD on WSL: AMD SMI discovery and device telemetry | Radeon 860M, WSL AMD SMI/ROCDXG 1.2.2, Windows driver 32.0.22050.1003: 71.87 ms first discovery; 30 warm device samples, median 6.27 ms, max 9.09 ms, no failures | Startup discovery and per-refresh telemetry; host attribution reuses the current `/dev/dxg` holder scan. Shared sessions keep later discovery/collectors from shutting down live handles; multiple physical adapters unmeasured |
 | Ascend on Linux: `npu-smi` | Contributor reports ~0.5 s per command on an Atlas 300I Duo; not independently measured | Discovery is cached for 120 s. Each selected chip runs one `info` and one `proc-mem` command every 10 s and owns a watch process; multiple selected chips add their synchronous command costs |
 | Xe primary-GT frequency/throttle | B65, Linux 7.0.0-43-generic, 2026-11-15, 100 successful reads: 0.037 ms median / 0.383 ms max; whole `read_device`: 0.194 / 0.533 ms | Selected card per refresh; three frequency reads plus aggregate throttle snapshot. Idle hardware check; legacy per-flag fallback and active reasons have fixture coverage only |

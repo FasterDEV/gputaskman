@@ -26,7 +26,7 @@ from textual.widgets import DataTable, Footer, Static
 from .dxgi import VENDORS
 from .llm import gb
 from .nvml import format_metric
-from .report import DRM_NOTES, INFERRED_NOTE, ORDER_NOTE, vram_mark
+from .report import DRM_NOTES, INFERRED_NOTE, MAPPED_NOTE, ORDER_NOTE, vram_mark
 from .summary import METRICS, split_runs
 
 SPEEDS = (0.5, 1.0, 2.0, 4.0)
@@ -373,7 +373,7 @@ def process_rows(snapshot: dict) -> tuple[list[tuple[str, str, str, str, str, st
     """Table cells for the recorded processes, in the order the snapshot stored them.
 
     Returns the rows and any notes about rows that were not objects. VRAM is the recorded measured
-    bytes, or the inferred bytes with ``*`` / ``?``. A missing counter stays ``n/a``."""
+    bytes, or the inferred bytes with ``*`` / ``?``, or a ``~`` mapped-memory estimate. A missing counter stays ``n/a``."""
     procs = snapshot.get("processes")
     if not isinstance(procs, list):
         return [], ["processes is missing; none are shown"]
@@ -916,6 +916,9 @@ def _notes(snapshot: dict) -> list[str]:
     notes = []
     if any(isinstance(proc, dict) and proc.get("vram_inferred_by") == "consistent" for proc in procs):
         notes.append(INFERRED_NOTE)
+    if any(isinstance(proc, dict) and _shown_vram(proc) is None
+           and _number(proc.get("vram_mapped_estimate_bytes")) is not None for proc in procs):
+        notes.append(MAPPED_NOTE)
     if any(isinstance(proc, dict) and proc.get("vram_inferred_by") == "order" for proc in procs):
         notes.append(ORDER_NOTE)
     seen = set()
@@ -958,9 +961,13 @@ def _shown_vram(proc: dict) -> float | None:
 
 
 def _vram(proc: dict) -> str:
-    """Measured bytes, or an inferred size. ``*`` and ``?`` are only the marks the snapshot recorded."""
+    """Measured bytes, or an inferred size. ``*`` and ``?`` are only the marks the snapshot recorded.
+    ``~`` before a recorded mapped-memory estimate (Asahi), which is never sorted on or summed."""
     value = _shown_vram(proc)
-    return "n/a" if value is None else gb(value) + vram_mark(proc.get("vram_inferred_by"))
+    if value is None:
+        estimate = _number(proc.get("vram_mapped_estimate_bytes"))
+        return "n/a" if estimate is None else "~" + gb(estimate)
+    return gb(value) + vram_mark(proc.get("vram_inferred_by"))
 
 
 def _shared(snapshot: dict, proc: dict) -> str:

@@ -2404,6 +2404,150 @@ class AsahiTests(unittest.TestCase):
         self.assertEqual(gpu.dedicated, 8 * MiB)
         self.assertEqual(gpu.drm_reason, "")
 
+    def _maps(self, pid, *paths_and_sizes):
+        lines, start = [], 0x10000
+        for path, size in paths_and_sizes:
+            lines.append(f"{start:x}-{start + size:x} rw-s 0 00:07 134 {path}".rstrip())
+            start += size
+        (self.proc / str(pid)).mkdir(parents=True, exist_ok=True)
+        (self.proc / str(pid) / "maps").write_text("\n".join(lines) + "\n")
+
+    def test_mapped_node_bytes_are_a_display_only_estimate(self):
+        from gputaskman.report import vram_label
+
+        self.make_card()
+        _write_fd(self.proc, 10, 3, self.NO_FDINFO, target="/dev/dri/renderD128")
+        self._maps(10, ("/dev/dri/renderD128", 4 * MiB), ("/dev/dri/card1", 2 * MiB),
+                   ("/dev/dri/card2", 8 * MiB), ("/usr/lib/libGL.so", 16 * MiB), ("", 32 * MiB))
+        _write_fd(self.proc, 20, 3, self.NO_FDINFO, target="/dev/dri/renderD128")
+        self._maps(20, ("/usr/lib/libGL.so", 16 * MiB))  # holds the GPU, maps none of it
+        counters = self.counters()
+        rows = counters.sample()[0][counters.cards[0].key]
+        gpu = rows[10]
+        self.assertEqual(gpu.mapped_estimate, 6 * MiB)  # only this GPU's nodes, not the display controller's
+        self.assertFalse(gpu.attributed)
+        self.assertIsNone(gpu.shown_vram)  # never used for sorting, budgets or totals
+        self.assertEqual(vram_label(gpu), "~6 MB")
+        self.assertIsNone(rows[20].mapped_estimate)  # nothing mapped is no estimate, not 0
+        self.assertEqual(vram_label(rows[20]), "n/a")
+
+    def test_max_clock_comes_from_the_devicetree_opp_table(self):
+        dt = self.root / "dt" / "base"
+        gpu = dt / "soc" / "gpu@206400000"
+        gpu.mkdir(parents=True)
+        (gpu / "operating-points-v2").write_bytes((0x18).to_bytes(4, "big"))
+        other = dt / "opp-table-0"
+        (other / "opp00").mkdir(parents=True)
+        (other / "phandle").write_bytes((0x17).to_bytes(4, "big"))
+        (other / "opp00" / "opp-hz").write_bytes((3_000_000_000).to_bytes(8, "big"))
+        table = dt / "opp-table-gpu"
+        (table / "phandle").parent.mkdir(parents=True)
+        (table / "phandle").write_bytes((0x18).to_bytes(4, "big"))
+        for i, hz in enumerate((444_000_000, 1_398_000_000, 912_000_000)):
+            (table / f"opp0{i}").mkdir()
+            (table / f"opp0{i}" / "opp-hz").write_bytes(hz.to_bytes(8, "big"))
+        device = self.make_card()
+        os.symlink(gpu, device / "of_node")
+        card = drm.cards(str(self.root / "drm"))[0]
+        self.assertEqual(card.clock_max, 1398)
+        device_metrics = drm.read_device(card, 0)
+        self.assertEqual(device_metrics.sm_clock_max, 1398)
+        self.assertIsNone(device_metrics.sm_clock)  # the current clock is not exposed
+
+    def test_missing_opp_table_leaves_the_clock_unknown(self):
+        self.make_card()
+        self.assertIsNone(drm.cards(str(self.root / "drm"))[0].clock_max)
+
+    def test_smc_gpu_sensors_by_label(self):
+        hwmon = self.root / "hwmon"
+        smc = hwmon / "hwmon2"
+        smc.mkdir(parents=True)
+        (smc / "name").write_text("macsmc_hwmon\n")
+        for name, label, value in (("temp1", "NAND Flash Temperature", 90000), ("temp2", "GPU Temperature 1", 41500),
+                                   ("temp3", "GPU Temperature 2", 43250), ("power1", "Total System Power", 9000000),
+                                   ("power2", "GPU Power", 1250000)):
+            (smc / f"{name}_label").write_text(label + "\n")
+            (smc / f"{name}_input").write_text(f"{value}\n")
+        other = hwmon / "hwmon0"
+        other.mkdir()
+        (other / "name").write_text("macsmc_battery\n")
+        (other / "temp1_label").write_text("GPU Temperature\n")  # not the SMC sensor node
+        (other / "temp1_input").write_text("99000\n")
+        self.assertEqual(drm._smc_gpu_sensors(str(hwmon)), (43.25, 1.25))
+        (smc / "temp2_label").unlink()
+        (smc / "temp3_label").unlink()
+        (smc / "power2_label").unlink()
+        self.assertEqual(drm._smc_gpu_sensors(str(hwmon)), (None, None))  # unexported: unknown, never system power
+        self.assertEqual(drm._smc_gpu_sensors(str(self.root / "missing")), (None, None))
+
+    def test_mapped_reads_are_budgeted_and_cached_per_process(self):
+        from gputaskman.pdh import ProcGpu
+
+        now = [0.0]
+        sizes = {10: 4 * MiB, 20: 8 * MiB, 30: 0}
+        reads = []
+
+        def read(_proc, pid, _nodes):
+            reads.append(pid)
+            now[0] += 0.015  # each maps read costs 15 ms of the 20 ms budget
+            return sizes[pid]
+
+        clock = Clock()
+        counters = drm.DrmCounters([], proc=str(self.proc), clock=clock, timer=lambda: now[0])
+        self.assertEqual(counters.maps_budget, drm.MAPS_BUDGET)
+        counters._known = {pid: (str(pid * 10), [], False, True) for pid in (10, 20, 30)}
+
+        def refresh():
+            rows = {pid: ProcGpu() for pid in (10, 20, 30)}
+            counters.status = ""
+            with patch.object(drm, "_mapped_bytes", side_effect=read):
+                counters._estimate_mapped([(pid, ("renderD128",), rows[pid]) for pid in rows])
+            return {pid: row.mapped_estimate for pid, row in rows.items()}
+
+        self.assertEqual(refresh(), {10: 4 * MiB, 20: 8 * MiB, 30: None})  # 30 never read: unknown, not 0
+        self.assertEqual(reads, [10, 20])
+        self.assertIn("not re-read for 1 processes", counters.status)
+
+        reads.clear()
+        clock.t = 5
+        sizes.update({10: 6 * MiB, 20: 2 * MiB})
+        # The unread process goes first, then the longest unread; 20 keeps its last estimate.
+        self.assertEqual(refresh(), {10: 6 * MiB, 20: 8 * MiB, 30: None})  # 30 mapped nothing: still no estimate
+        self.assertEqual(reads, [30, 10])
+
+        reads.clear()
+        counters.maps_budget = 0
+        counters._known[10] = ("777", [], False, True)  # pid reused by a new process
+        counters._known[20] = ("888", [], False, True)
+        estimates = refresh()
+        self.assertEqual(len(reads), 1)  # the first is always read so the rotation advances
+        stale = ({10, 20} - set(reads)).pop()
+        self.assertIsNone(estimates[stale])  # a reused pid never inherits the old process's estimate
+
+        reads.clear()
+        counters.maps_budget = None  # one-shot output reads every holder
+        refresh()
+        self.assertEqual(sorted(reads), [10, 20, 30])
+
+    def test_platform_output_leaves_out_fields_that_do_not_apply(self):
+        from gputaskman.collector import Snapshot
+        from gputaskman.report import to_text
+        from gputaskman.telemetry import DeviceTelemetry
+        from gputaskman.app import GpuTaskManager
+
+        nv = DeviceTelemetry(index=0, source="Asahi DRM", sm_clock_max=1398, temp=41.0)
+        snap = Snapshot(taken=1, adapter=None, adapters=[], nv=nv, driver="", cuda="", vram_total=0, vram_used=None,
+                        shared_used=None, backend="drm", procs=[])
+        text = to_text(snap)
+        self.assertIn("GPU mem N/A", text)
+        self.assertIn("clock max 1398 MHz", text)
+        self.assertIn("41C", text)
+        for absent in ("PCIe", "video", "shared (in system RAM)", "mem-bandwidth", "P N/A"):
+            self.assertNotIn(absent, text)
+        panel = "\n".join(item.plain for item in GpuTaskManager().render_device(snap).renderables)
+        self.assertIn("clock max 1398 MHz", panel)
+        self.assertNotIn("PCIe", panel)
+
     def test_device_readings_are_unknown(self):
         self.make_card()
         device = drm.read_device(drm.cards(str(self.root / "drm"))[0], 0)

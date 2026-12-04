@@ -95,6 +95,10 @@ class ProcGpu:
     # inferred; kept apart from `dedicated` so it isn't counted twice next to the measured host row.
     inferred: float | None = None
     inferred_by: str = ""  # "consistent" (candidates agree on bytes) | "order" (heuristic owner)
+    # DRM without fdinfo (Asahi): bytes of the GPU's DRM nodes this process has mapped, from /proc/<pid>/maps. An
+    # estimate of its GPU buffers (unmapped buffers are missing, shared ones can repeat across processes): shown
+    # with "~", never summed, never used for sorting, model budgets or scan priority (rules 1 and 4).
+    mapped_estimate: float | None = None
     # DRM fdinfo (amdgpu, Intel): resident bytes in every buffer this process can reach, shared ones included. A reference
     # for display only; the same buffer can appear under several processes, so these are never summed. None: unknown.
     resident_vram: float | None = None

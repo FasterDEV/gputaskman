@@ -164,7 +164,7 @@ Validated live: Windows 11 with an RTX 4080 SUPER (WDDM, plus WSL2), a Linux con
 RTX 3060 Ti, macOS 26.3.1 on an M4 Mac mini (Metal; own-user processes, not run as root),
 bare-metal Linux with an amdgpu Radeon RX 9070-series card plus a Radeon 610M (DRM path), and
 bare-metal Linux on a laptop with an RTX 4050 Laptop GPU plus an AMD Phoenix iGPU (NVML and DRM side by side).
-Asahi Linux on an M2 MacBook Air (`asahi` driver, no fdinfo: GPU detection and holder listing only) was validated by a contributor.
+Asahi Linux on an M2 MacBook Air (`asahi` driver, no fdinfo: GPU detection, holder listing, the `~` mapped-memory estimate and the devicetree max clock) was validated by a contributor; its SMC GPU temperature/power lookup is fixture-only.
 Intel i915 (an Arc A770 with resizable BAR plus a UHD 730) was validated by a contributor, not repeated by
 the maintainer. So was an NVIDIA P102-100 in TCC mode on Windows (detection, telemetry, and per-process
 VRAM matching `nvidia-smi`), and Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fixed 1 GiB D3D12

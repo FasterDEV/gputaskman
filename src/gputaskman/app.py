@@ -24,7 +24,7 @@ from .host import HostSample, HostSampler
 from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
 from .recovery import LiveCollectors
-from .report import (DRM_RESIDENT_NOTE, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
+from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
                      inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
                      wddm_fallback_note, wsl_note)
 
@@ -129,7 +129,9 @@ the VRAM column, not dedicated VRAM; Shared/Paged and device-wide memory/load st
 Engine timing requires kernel support and administrator-enabled profiling; the monitor never enables it.
 Proprietary `/dev/mali*` and `lima` drivers are not supported. Mali hardware is not yet validated.
 **Apple silicon on Asahi Linux** (`asahi`) is detected, and processes holding the GPU are listed, but the driver
-publishes no DRM fdinfo: per-process VRAM and GPU%, and device-wide memory/load, stay unavailable.
+publishes no DRM fdinfo: per-process GPU% and device-wide memory/load stay unavailable, and memory is a `~`
+estimate of the GPU buffers each process has mapped (never summed). Clock shows the devicetree maximum;
+temperature and power need the SMC's GPU sensors in the devicetree.
 Only processes you can inspect are
 listed, and the header says how many it couldn't; run with `sudo` to see other users'. Under **WSL**, Windows
 charges all Linux GPU memory to the VM (`vmwp.exe`), so VRAM and load are device-wide only; rows
@@ -605,7 +607,8 @@ class GpuTaskManager(App):
         if tail.plain:
             used_text = used_text.ljust(USED_LABEL_WIDTH)
         width = max(min(self.size.width - 40 - len(tail.plain), 90), 20)
-        vram = Text("VRAM " if s.backend != "metal" or macos_memory_label(s) == "VRAM" else "GPU mem ")
+        vram = Text("GPU mem " if unified_platform(s) or (s.backend == "metal" and macos_memory_label(s) != "VRAM")
+                    else "VRAM ")
         vram.append_text(stacked_bar(parts, s.vram_total, width))
         vram.append(used_text, style="bold")
         vram.append_text(tail)
@@ -637,6 +640,10 @@ class GpuTaskManager(App):
             lines.append(Text(f"GPU {format_metric(nv.util_gpu, unit='%')}",
                               style=f"bold {self.CHART_COLORS['GPU']}"))
             lines.append(Text(WDDM_DEVICE_NOTE, style="grey70"))
+        elif nv and unified_platform(s):
+            line = platform_device_line(nv)
+            gpu, _, rest = line.partition("  ")
+            lines.append(Text.assemble((gpu, f"bold {self.CHART_COLORS['GPU']}"), ("  " + rest, "grey70")))
         elif nv:
             rx = nv.pcie_rx_kbs / 1024 if nv.pcie_rx_kbs is not None else None
             tx = nv.pcie_tx_kbs / 1024 if nv.pcie_tx_kbs is not None else None
@@ -798,7 +805,8 @@ class GpuTaskManager(App):
                          style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI") and s.shared_is_spill
                          else "yellow")
             paged = Text(gb(r.gpu.paged_out) if wddm and r.gpu.paged_out >= 1 << 20 else "", justify="right", style="grey62")
-            if (wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available:
+            if ((wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available
+                    and not unified_platform(s)):
                 shared = Text("n/a", justify="right", style="grey62")
             if wddm and not r.gpu.paged_available:
                 paged = Text("n/a", justify="right", style="grey62")
@@ -859,11 +867,15 @@ class GpuTaskManager(App):
             paged_text = ("   compressed ", swapped)
         else:
             paged_text = ("   paged(est) ", gb(r.gpu.paged_out) if wddm and r.gpu.paged_available else "n/a")
-        hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
-                            (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
-                             "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill else ""),
-                            paged_text[0], paged_text[1],
-                            "   engines ", engines if has_engine_counters(s, r) else "n/a")
+        if unified_platform(s):  # unified memory: no separate shared or paged bucket exists
+            hdr = Text.assemble(("GPU mem ", "bold"), (vram_label(r.gpu), "bold"),
+                                "   engines ", engines if has_engine_counters(s, r) else "n/a")
+        else:
+            hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
+                                (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
+                                 "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill else ""),
+                                paged_text[0], paged_text[1],
+                                "   engines ", engines if has_engine_counters(s, r) else "n/a")
         if r.detail.runtimes:
             hdr.append("   runtime ", style="grey62")
             hdr.append(" ".join(r.detail.runtimes), style="cyan")
@@ -877,6 +889,9 @@ class GpuTaskManager(App):
         if not r.host and not r.gpu.attributed:
             if r.gpu.inferred is not None:
                 out.append(Text(inferred_note(r.gpu), style="grey62"))
+            elif s.backend == "drm" and r.gpu.mapped_estimate is not None:
+                out.append(Text(drm_note(r.gpu), style="grey62"))
+                out.append(Text(MAPPED_NOTE, style="grey62"))
             elif s.wsl_split:
                 out.append(Text(f"No per-process VRAM: {s.wsl_split}.", style="grey62"))
             elif s.backend == "drm":

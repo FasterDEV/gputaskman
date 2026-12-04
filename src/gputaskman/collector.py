@@ -293,7 +293,7 @@ class Collector:
         elif drm is not None:
             drm.start(self.drm_card)  # process baseline plus device counters for the selected GPU only
             if scan_budget is None:
-                drm.scan_budget = None  # one-shot output sees every process
+                drm.scan_budget = drm.maps_budget = None  # one-shot output sees every process
         # Huawei Ascend NPU (no DRM): one selected chip and its owned watch process.
         self.ascend_chip = None
         self.ascend = None
@@ -496,7 +496,8 @@ class Collector:
                 snap.counter_status = (
                     "Apple silicon (Asahi) uses unified system memory, not dedicated VRAM. The asahi driver "
                     "publishes no per-process DRM fdinfo or device-wide memory and load, so processes holding "
-                    "the GPU are listed with memory and GPU% unavailable."
+                    "the GPU are listed with GPU% unavailable and memory as a ~ estimate of their CPU-mapped GPU "
+                    "buffers. Temperature and power appear when the devicetree exports the SMC's GPU sensors."
                 )
             if self.drm_card.intel and nv is not None:
                 from .drm import intel_counter_status
