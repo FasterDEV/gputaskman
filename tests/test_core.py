@@ -3435,6 +3435,23 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertGreaterEqual(note.region.height, 2)
                 self.assertIn("0–200 W", str(app.query_one("#chart-note", Static).content))
 
+    async def test_inspector_bar_follows_a_resize_while_paused(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                await pilot.press("p")
+                for width, bar_width in ((80, 72), (180, 100), (60, 52)):
+                    with self.subTest(width=width):
+                        await pilot.resize_terminal(width, 50)
+                        await pilot.pause()
+                        bar = next(line for line in app.query_one("#inspector", Static).content.renderables
+                                   if getattr(line, "plain", "") and set(line.plain) <= {"█", "░"})
+                        self.assertEqual(len(bar.plain), bar_width)
+                        self.assertTrue(app.paused)
+
     async def test_all_charts_work_without_nvml_or_vram_capacity(self):
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()

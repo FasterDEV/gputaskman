@@ -774,6 +774,7 @@ class GpuTaskManager(App):
     def on_resize(self) -> None:
         if self.is_mounted and self.snap is not None:
             self.call_after_refresh(self.render_dashboard)
+            self.call_after_refresh(self.render_inspector)  # its bar is sized to the window too
 
     def visible_rows(self, s: Snapshot) -> list[ProcRow]:
         rows = s.procs
