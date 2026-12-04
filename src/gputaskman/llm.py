@@ -845,7 +845,11 @@ def _match_lmstudio(v: LlmView, server: ServerInfo | None, host: ServerInfo | No
 
 def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | None,
                log_path: str | None = None, host: ServerInfo | None = None, attributed: bool = True,
-               server_source: str | None = None) -> LlmView:
+               server_source: str | None = None, other_gpu_vram: float = 0, other_gpus: int = 0,
+               unread_gpus: int = 0) -> LlmView:
+    """The breakdown of `vram`, this process's memory on one GPU. `other_gpu_vram` is what the same process
+    holds (measured) on `other_gpus` other GPUs: a model split across GPUs is compared with all of it.
+    `unread_gpus` other GPUs were not read, so what the process holds there is unknown."""
     v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
                 server_source=(server_source or "process") if server else None)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
@@ -941,10 +945,22 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     ngl = v.flags.get("ngl") if len(v.models) == 1 else None
     weights = sum(g.gpu_weight_bytes(ngl) for g in v.models if g.kind != "LoRA adapter")
     weights += sum(g.tensor_bytes for g in v.models if g.kind == "LoRA adapter")
-    if total is not None and weights > total * 1.03 and total > 0:
-        v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(total)} of VRAM: "
+    held = total + int(other_gpu_vram) if total is not None and other_gpus else total
+    if total is not None and other_gpus and other_gpu_vram > 0:
+        v.notes.append(f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other "
+                       f"GPU{'s' if other_gpus > 1 else ''}; model weights are compared with its VRAM on all of "
+                       "them. How weights and KV cache divide between the GPUs is not measured.")
+    short = held is not None and weights > held * 1.03 and held > 0
+    if short:
+        where = f" on {other_gpus + 1} GPUs" if held != total else ""
+        v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(held)} of VRAM{where}: "
                        "partial offload, paging, or placement on another GPU may explain the gap.")
-        weights = total
+    if unread_gpus and (short or held != total):
+        v.notes.append(f"This process's VRAM on {unread_gpus} other GPU{'s' if unread_gpus > 1 else ''} is not "
+                       "read while this GPU is shown, so it is unknown, not zero, and the weights check leaves it "
+                       "out.")
+    if total is not None and weights > total:
+        weights = total  # the segments describe this GPU's VRAM only
     if weights:
         label = "weights" if len(v.models) == 1 else f"weights ({len(v.models)} files)"
         v.segments.append(Segment(label, weights, "weights"))

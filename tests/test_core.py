@@ -29,6 +29,7 @@ from gputaskman.app import GpuTaskManager, explain, spark, stacked_bar
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
+from gputaskman.drm import DrmCard
 from gputaskman.dxgi import Adapter
 from gputaskman.gguf import GgufInfo, merge_split, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
@@ -1825,6 +1826,105 @@ def gguf(arch: str, **meta) -> GgufInfo:
 
 
 LAYA = dict(block_count=30, context_length=8192, **{"decision.type": "laya", "attention.causal": False})
+
+
+def two_gpu_llama_collector() -> Collector:
+    """A llama-server split across two 32 GB Radeons (--tensor-split), beside an iGPU and a guessed owner."""
+    shown = Adapter(1, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    second = Adapter(2, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    igpu = Adapter(3, "Intel UHD Graphics 770", 0x8086, 128 * MiB, 16 * GiB, False)
+    guessed = Adapter(4, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    c = Collector.__new__(Collector)
+    c.adapter, c.adapters = shown, [shown, second, igpu, guessed]
+    c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+    c.nvml = Mock(ok=False)
+    c.adl, c.amdsmi = Mock(**{"sample.return_value": None}), Mock(**{"sample.return_value": None})
+    c.counters = Mock(host_procs={})
+    c.counters.sample.return_value = ({
+        1: {7: ProcGpu(dedicated=25 * GiB, shared=2 * GiB, committed=27 * GiB)},
+        2: {7: ProcGpu(dedicated=26 * GiB, shared=2 * GiB, committed=28 * GiB)},
+        3: {7: ProcGpu(dedicated=GiB, committed=GiB)},  # an iGPU's "dedicated" is system RAM
+        4: {7: ProcGpu(attributed=False, inferred=5 * GiB, inferred_by="order")},  # a guess, not measured
+    }, {1: AdapterGpu(dedicated=25 * GiB, shared=2 * GiB)})
+    c.inspector, c.prober = Mock(), Mock()
+    c.inspector.get.return_value = ProcDetail(
+        7, "llama-server.exe", runtimes=["ggml"],
+        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"], kind="LLM")])
+    c.prober.get.return_value = None
+    c.prober.locked_port.return_value = None
+    return c
+
+
+class MultiGpuWeightTests(unittest.TestCase):
+    """llama.cpp --tensor-split puts layers on several GPUs; one process then holds VRAM on each of them."""
+
+    def view(self, vram: int, other: int, others: int, unread: int = 0) -> LlmView:
+        model = gguf("qwen3", block_count=2, context_length=4096)
+        model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}  # 30 GiB of weights, more than one GPU holds
+        d = ProcDetail(7, "llama-server.exe", models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            return build_view(d, vram, 0, None, other_gpu_vram=other, other_gpus=others, unread_gpus=unread)
+
+    def test_weights_split_across_gpus_are_compared_with_vram_on_all_of_them(self):
+        v = self.view(25 * GiB, 26 * GiB, 1)
+        self.assertFalse([n for n in v.notes if "Weights need" in n])
+        self.assertIn("also holds 26.00 GB of VRAM on 1 other GPU", " ".join(v.notes))
+        self.assertEqual(v.segments[0].bytes, 25 * GiB)  # this GPU's bar holds only this GPU's bytes
+
+    def test_weights_beyond_every_gpu_are_still_flagged(self):
+        v = self.view(10 * GiB, 10 * GiB, 1)
+        self.assertIn("Weights need ~30.00 GB but the process holds 20.00 GB of VRAM on 2 GPUs",
+                      " ".join(v.notes))
+
+    def test_one_gpu_keeps_the_old_check(self):
+        v = self.view(10 * GiB, 0, 0)
+        self.assertIn("Weights need ~30.00 GB but the process holds 10.00 GB of VRAM: ", " ".join(v.notes))
+        self.assertNotIn("also holds", " ".join(v.notes))
+
+    def test_collector_passes_measured_vram_of_the_same_pid_on_other_gpus(self):
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            two_gpu_llama_collector().sample()
+        self.assertEqual(view.call_args.args[1], 25 * GiB)
+        self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]),
+                         (26 * GiB, 1))
+
+    def test_integrated_gpu_is_left_out_on_both_sides(self):
+        # An iGPU's memory is system RAM: it is neither a peer of a discrete GPU nor split with them.
+        c = two_gpu_llama_collector()
+        c.adapter = c.adapters[2]  # the Intel UHD 770
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            c.sample()
+        self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]), (0, 0))
+
+    def test_linux_integrated_peer_is_known_by_its_drm_card(self):
+        # On Linux an Intel iGPU's adapter has no shared-memory size, so the Windows heuristic can't see it.
+        c = two_gpu_llama_collector()
+        linux_igpu = Adapter(5, "Intel UHD Graphics", 0x8086, 0, 0, False)
+        self.assertFalse(linux_igpu.integrated_gpu)
+        c.adapters.append(linux_igpu)
+        c._note_drm_cards([DrmCard(key=5, pdev="0000:00:02.0", sysfs="/x/card1/device", driver="i915",
+                                   vendor_id=0x8086, device_id=0xA782, name="Intel UHD Graphics", vram_total=0,
+                                   integrated=True, intel=True)], read=True)
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: ProcGpu(dedicated=26 * GiB)},
+                    5: {7: ProcGpu(dedicated=GiB)}}
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (26 * GiB, 1, 0))
+
+    def test_gpus_whose_processes_are_not_read_are_counted_as_unread(self):
+        # Native Linux reads AMD and Intel processes (DRM fdinfo) only when one of those GPUs is shown.
+        c = two_gpu_llama_collector()
+        amd = DrmCard(key=2, pdev="0000:43:00.0", sysfs="/x/card2/device", driver="amdgpu", vendor_id=0x1002,
+                      device_id=0x7551, name="AMD Radeon AI PRO R9700", vram_total=32 * GiB, integrated=False)
+        c._note_drm_cards([amd], read=False)
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}}
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1))
+
+    def test_unread_gpus_are_named_when_weights_do_not_fit(self):
+        v = self.view(10 * GiB, 0, 0, unread=1)
+        self.assertIn("This process's VRAM on 1 other GPU is not read while this GPU is shown",
+                      " ".join(v.notes))
+        self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unread=1).notes if "not read" in n])
 
 
 class IdentityTests(unittest.TestCase):

@@ -251,6 +251,8 @@ class Collector:
     _mac_driver = ""  # "macOS 26.3.1" on the metal backend, read once at startup
     SCAN_BUDGET = 0.15  # seconds of memory-map scanning per sample; leftovers wait for the next sample
     drm_card = None  # the selected GPU's AMD or Intel card, when it is one (drm.DrmCard)
+    _integrated_keys: frozenset = frozenset()  # DRM cards that are integrated GPUs
+    _unread_keys: frozenset = frozenset()  # discrete DRM cards whose processes this collector doesn't read
     ascend = None  # AscendCounters, when LinuxCounters owns one
     ascend_chip = None  # the selected GPU's Ascend chip, when it is one (ascend.AscendChip)
 
@@ -291,6 +293,8 @@ class Collector:
         if drm is not None and self.adapter and self.adapter.vendor_id != VENDOR_NVIDIA:
             self.drm_card = next((c for c in drm.cards if c.key == self.adapter.luid
                                   and c.vendor_id == self.adapter.vendor_id), None)
+        if drm is not None:
+            self._note_drm_cards(drm.cards, read=self.drm_card is not None)
         if drm is not None and self.drm_card is None:
             self.counters.drm = None  # an NVIDIA GPU is shown: don't walk every process's fds for nothing
         elif drm is not None:
@@ -614,10 +618,14 @@ class Collector:
             unproven_owner = snap.backend == "nvml" and bool(row.gpu.inferred_by)
             held = 0 if unproven_owner else (
                 (row.gpu.shown_vram or 0) + (0 if snap.shared_is_spill else (row.gpu.shared or 0)))
+            # An integrated GPU (where shared memory is not spill) holds system RAM: it is no peer in a split.
+            other_vram, other_gpus, unread = (self._other_gpu_vram(per_luid, luid, row.pid) if snap.shared_is_spill
+                                              else (0, 0, 0))
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,
-                                 server_source="process" if own else "parent" if host else None)
+                                 server_source="process" if own else "parent" if host else None,
+                                 other_gpu_vram=other_vram, other_gpus=other_gpus, unread_gpus=unread)
             locked = None if own else self.prober.locked_port(ports, key, kind=kind, origin=own_origin)
             if locked:
                 why = ("rejected the key from the launch arguments" if key else
@@ -630,6 +638,30 @@ class Collector:
 
         self.inspector.prune(set(procs))
         return snap
+
+    def _note_drm_cards(self, cards: list, read: bool) -> None:
+        """Remember which DRM cards are integrated GPUs, and, when this collector doesn't read DRM processes
+        (an NVIDIA GPU is shown), which discrete cards it can't see a process's VRAM on."""
+        self._integrated_keys = frozenset(c.key for c in cards if c.integrated)
+        self._unread_keys = frozenset() if read else frozenset(c.key for c in cards if not c.integrated)
+
+    def _other_gpu_vram(self, per_luid: dict, luid: int, pid: int) -> tuple[int, int, int]:
+        """Measured VRAM the same process holds on the other discrete GPUs, on how many (llama.cpp
+        --tensor-split), and how many other discrete GPUs it can't be read on, so it is unknown there.
+        Inferred owners and an integrated GPU's system memory are not VRAM held here."""
+        total, gpus, unread = 0, 0, 0
+        for adapter in self.adapters:
+            if (adapter.luid == luid or getattr(adapter, "integrated_gpu", False)
+                    or adapter.luid in self._integrated_keys):
+                continue
+            if adapter.luid in self._unread_keys:
+                unread += 1
+                continue
+            g = per_luid.get(adapter.luid, {}).get(pid)
+            if g is not None and g.attributed and "dedicated" in g.available and g.dedicated >= MiB:
+                total += int(g.dedicated)
+                gpus += 1
+        return total, gpus, unread
 
     def _add_host_rows(self, snap: Snapshot) -> None:
         """Windows processes on this GPU, plus the WSL VM itself (vmwp.exe: the exact total of Linux VRAM)."""
