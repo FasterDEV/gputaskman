@@ -39,6 +39,8 @@ class GgufInfo:
     tensor_bytes: int = 0
     layer_bytes: dict[int, int] = field(default_factory=dict)  # blk index -> bytes
     token_embd_bytes: int = 0
+    # per_layer_token_embd (Gemma 3n, Qwen4): an input table like token_embd, so llama.cpp keeps it on the CPU
+    ple_bytes: int = 0
     output_bytes: int = 0  # output.weight (or tied token_embd copy) + output_norm
     other_bytes: int = 0
     error: str | None = None
@@ -55,6 +57,8 @@ class GgufInfo:
     def kind(self) -> str:
         """What the file is, from header keys only (most specific first)."""
         t = self.metadata.get("general.type", "model")
+        if self.tensor_bytes and self.ple_bytes == self.tensor_bytes:
+            return "per-layer embeddings"  # an external PLE table that llama.cpp loads beside the model
         if self.arch == "clip" or t == "mmproj":
             return "vision projector"
         if t == "adapter":
@@ -100,6 +104,11 @@ class GgufInfo:
         return self.meta("attention.sliding_window")
 
     @property
+    def split_part(self) -> bool:
+        """One part of a model split across several files (gguf-split); the others hold the rest."""
+        return int(self.metadata.get("split.count", 0) or 0) > 1
+
+    @property
     def params_label(self) -> str:
         n = self.n_params
         if n >= 1e9:
@@ -109,15 +118,15 @@ class GgufInfo:
         return str(n)
 
     def gpu_weight_bytes(self, n_gpu_layers: int | None = None) -> int:
-        """Bytes llama.cpp would place on the GPU. Input embeddings always stay on the CPU."""
+        """Bytes llama.cpp would place on the GPU. Input tables (token_embd, per_layer_token_embd) stay on the CPU."""
         L = self.n_layers or len(self.layer_bytes)
         ngl = L + 1 if n_gpu_layers is None or n_gpu_layers < 0 else n_gpu_layers
         first_gpu = max(L - ngl, 0)
         total = sum(b for i, b in self.layer_bytes.items() if i >= first_gpu)
         if ngl > L:
             total += self.output_bytes
-        if not self.layer_bytes:  # non-transformer (e.g. CLIP/whisper): assume everything goes up
-            total = self.tensor_bytes
+        if not self.layer_bytes and not self.split_part:  # non-transformer (e.g. CLIP/whisper): everything goes up
+            total = self.tensor_bytes - self.ple_bytes
         return total
 
     def kv_bytes_per_token(self, type_bytes: float = 2.0) -> int | None:
@@ -250,6 +259,8 @@ def _read_cached(path: str, size: int, mtime: float) -> GgufInfo:
             info.layer_bytes[idx] = info.layer_bytes.get(idx, 0) + nbytes
         elif name.startswith("token_embd."):
             info.token_embd_bytes += nbytes
+        elif name.startswith("per_layer_token_embd."):
+            info.ple_bytes += nbytes
         elif name.startswith("output"):
             info.output_bytes += nbytes
         else:

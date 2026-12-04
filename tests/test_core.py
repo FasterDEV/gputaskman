@@ -1651,6 +1651,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.gpu_weight_bytes(0), 0)
         self.assertEqual(model.kv_bytes_per_token(), 64)
 
+    def test_external_per_layer_embedding_table_is_listed_as_a_side_file(self):
+        main = gguf("qwen4exp", block_count=2, context_length=4096, **{"general.name": "Qwen4"})
+        ple = GgufInfo(path="ple.gguf", file_size=8192, version=3, tensor_bytes=8192, ple_bytes=8192)
+        row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=GiB), ProcDetail(1, "llama-server.exe"),
+                      LlmView(models=[main, ple]))
+        self.assertEqual(row.inside, "Qwen4 0 ?, +per-layer embeddings")
+
     def test_truncated_model_reports_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "truncated.gguf"

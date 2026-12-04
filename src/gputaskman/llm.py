@@ -785,7 +785,8 @@ def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
     return f"{record.device} {record.kind}: {size} at {when}"
 
 
-_SIDE_KINDS = ("vision projector", "LoRA adapter")
+# Files loaded beside a model; the PLE table is an input embedding that llama.cpp keeps on the CPU.
+SIDE_KINDS = ("vision projector", "LoRA adapter", "per-layer embeddings")
 
 
 def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: ServerInfo | None,
@@ -813,7 +814,7 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
                     f.add_source("api")
                     matched.append(om)
     lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
-    primary = [f for f in files if f.has_model_evidence and f.kind not in _SIDE_KINDS]
+    primary = [f for f in files if f.has_model_evidence and f.kind not in SIDE_KINDS]
     if lms and lms.models_complete and len(lms.models) == 1 and len(primary) == 1:
         # LM Studio keys don't map to paths; only pair a complete one-to-one listing.
         primary[0].add_source("api")
@@ -885,7 +886,7 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         for om in matched or (server.models if server and server.kind == "ollama" else []):
             if om.get("ctx"):
                 v.n_ctx = v.n_ctx or om["ctx"]
-    primaries = [g for g in v.models if g.kind not in _SIDE_KINDS]
+    primaries = [g for g in v.models if g.kind not in SIDE_KINDS]
     no_kv = bool(primaries) and all(not g.causal for g in primaries)
 
     total = int(vram) if attributed else None  # None: the OS can't say how much VRAM this process holds

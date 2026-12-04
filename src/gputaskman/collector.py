@@ -15,7 +15,7 @@ from .adl import Adl
 from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDOR_QUALCOMM, Adapter,
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
-from .llm import LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled
+from .llm import SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled
 from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
@@ -96,7 +96,7 @@ class ProcRow:
         if self.llm and self.llm.models:
             parts = []
             for i, g in enumerate(self.llm.models):
-                if g.kind in ("vision projector", "LoRA adapter"):
+                if g.kind in SIDE_KINDS:
                     parts.append(f"+{g.kind}")
                 else:
                     parts.append(f"{self.llm.label(i)} {g.params_label} {g.quant}")
