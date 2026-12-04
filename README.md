@@ -60,6 +60,17 @@ brew install shanselman/gputaskman/gputaskman
 Upgrade with `brew upgrade gputaskman`. The formula follows tagged PyPI releases; Homebrew still
 requires the supported GPU driver for device telemetry.
 
+## Run the TUI in a browser
+
+Textual can serve the same terminal UI through xterm.js, without a separate web interface:
+
+```sh
+uvx --from textual-dev --with gputaskman textual serve --host 127.0.0.1 gputaskman
+```
+
+Open the localhost URL printed by the command. This is Textual's experimental browser runner, not a
+gputaskman web server; bind to localhost unless you have separately secured access.
+
 ## Portable Windows download
 
 The [Releases page](https://github.com/shanselman/gputaskman/releases) is where tagged builds
