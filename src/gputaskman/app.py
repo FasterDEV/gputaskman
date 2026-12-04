@@ -965,7 +965,7 @@ class GpuTaskManager(App):
                     mt.add_row(Text(v.kind_label(i), style="magenta"), v.label(i), g.arch, g.params_label, g.quant,
                                str(g.n_layers or ""), f"{g.ctx_train:,}" if g.ctx_train else "",
                                gb(g.gpu_weight_bytes()), Text(f.evidence if f else "", style="green"),
-                               Text(os.path.basename(g.path), style="grey50", overflow="ellipsis"))
+                               Text(v.file_label(i), style="grey50", overflow="ellipsis"))
                 out.append(mt)
             for f in v.other_files:
                 kind = f", {f.kind_label}" if f.kind_label else ""

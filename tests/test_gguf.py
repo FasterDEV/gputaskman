@@ -3,7 +3,7 @@ import struct
 import tempfile
 import unittest
 
-from gputaskman.gguf import _read_cached
+from gputaskman.gguf import _read_cached, merge_split, read_gguf, split_key
 
 U16, I32, STRING = 2, 5, 8
 
@@ -76,6 +76,13 @@ class GgufHeaderTests(GgufFileTestCase):
         self.assertEqual(info.name, "Tiny")
         self.assertEqual(info.metadata["tokenizer.huggingface.json"], f"<string[{len(big)} bytes]>")
 
+    def test_split_keys_that_are_not_part_numbers_are_an_error(self):
+        # The reader keeps any value type; a split.count that is not a number must not break the caller later.
+        for key in ("split.count", "split.no"):
+            with self.subTest(key):
+                info = self.read(gguf_model({**LLM_META, key: "two"}, [("blk.0.attn_q.weight", 1024)]))
+                self.assertIn(key, info.error)
+
     def test_string_cut_short_is_truncation(self):
         header = gguf_bytes([(b"general.name", b"Tiny")])
         info = self.read(header[:-2])
@@ -118,6 +125,125 @@ class GgufWeightTests(GgufFileTestCase):
                                     [("v.blk.0.attn_q.weight", 1024), ("mm.0.weight", 512)]))
         self.assertEqual(info.kind, "vision projector")
         self.assertEqual(info.gpu_weight_bytes(), 1536)
+
+
+
+def split_meta(no: int, count: int, tensors: int) -> dict:
+    return {"split.no": (U16, no), "split.count": (U16, count), "split.tensors.count": (I32, tensors)}
+
+
+class SplitModelTests(unittest.TestCase):
+    """gguf-split writes the model's metadata into part 1 only; llama.cpp loads every part from part 1's name."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = directory.name
+
+    def part(self, no: int, count: int, data: bytes, prefix: str = "Qwen4-UD-Q4_K_XL") -> str:
+        path = os.path.join(self.dir, f"{prefix}-{no:05d}-of-{count:05d}.gguf")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def write_qwen4_split(self) -> tuple[str, str]:
+        """Like unsloth's Qwen4 split: the per-layer embedding table alone in part 2."""
+        first = self.part(1, 2, gguf_model({**LLM_META, "general.name": "Qwen4", **split_meta(0, 2, 5)}, [
+            ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024), ("token_embd.weight", 512),
+            ("output.weight", 256)]))
+        second = self.part(2, 2, gguf_model(split_meta(1, 2, 5), [("per_layer_token_embd.weight", 8192)]))
+        return first, second
+
+    def test_parts_merge_into_one_model_with_part_one_metadata(self):
+        first, second = self.write_qwen4_split()
+        model = merge_split(read_gguf(first))
+        self.assertIsNone(model.error)
+        self.assertEqual((model.path, model.split_parts), (first, [first, second]))
+        self.assertEqual((model.name, model.kind, model.n_layers), ("Qwen4", "LLM", 2))
+        self.assertEqual(model.file_size, os.path.getsize(first) + os.path.getsize(second))
+        self.assertEqual(model.tensor_bytes, 1024 + 1024 + 512 + 256 + 8192)
+        self.assertEqual(model.ple_bytes, 8192)
+        self.assertEqual(model.gpu_weight_bytes(), 1024 + 1024 + 256)
+
+    def test_any_part_gives_the_same_whole_model(self):
+        first, second = self.write_qwen4_split()
+        a, b = merge_split(read_gguf(first)), merge_split(read_gguf(second))
+        self.assertEqual((a.path, a.split_parts, a.n_params, a.gpu_weight_bytes()),
+                         (b.path, b.split_parts, b.n_params, b.gpu_weight_bytes()))
+
+    def test_output_head_in_another_part_is_not_a_tied_copy(self):
+        first = self.part(1, 2, gguf_model({**LLM_META, **split_meta(0, 2, 4)}, [
+            ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024), ("token_embd.weight", 512)]))
+        self.part(2, 2, gguf_model(split_meta(1, 2, 4), [("output.weight", 256)]))
+        self.assertEqual(merge_split(read_gguf(first)).gpu_weight_bytes(), 1024 + 1024 + 256)
+
+    def test_missing_part_keeps_the_parts_found(self):
+        first, second = self.write_qwen4_split()
+        os.remove(second)
+        model = merge_split(read_gguf(first))
+        self.assertEqual((model.split_parts, model.split_count), ([first], 2))
+        self.assertEqual(model.gpu_weight_bytes(), 1024 + 1024 + 256)
+
+    def test_complete_split_of_a_non_transformer_counts_every_tensor(self):
+        # A vision projector's layers are v.blk.N, not blk.N: with every part read, all of it goes up, as from one file.
+        meta = {"general.architecture": "clip", "general.type": "mmproj"}
+        first = self.part(1, 2, gguf_model({**meta, **split_meta(0, 2, 2)}, [("v.blk.0.attn_q.weight", 1024)]),
+                          "mmproj")
+        second = self.part(2, 2, gguf_model(split_meta(1, 2, 2), [("v.blk.1.attn_q.weight", 1024)]), "mmproj")
+        self.assertEqual(merge_split(read_gguf(first)).gpu_weight_bytes(), 2048)
+        os.remove(second)
+        self.assertEqual(merge_split(read_gguf(first)).gpu_weight_bytes(), 0)  # a part missing: not the whole model
+
+    def test_file_at_a_part_path_that_is_not_that_part_is_left_out(self):
+        cases = {"no split keys": {}, "another part's number": split_meta(0, 2, 5),
+                 "another split's count": split_meta(1, 3, 5)}
+        for i, (case, meta) in enumerate(cases.items()):
+            with self.subTest(case):
+                prefix = f"case{i}"
+                first = self.part(1, 2, gguf_model({**LLM_META, **split_meta(0, 2, 5)}, [
+                    ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024)]), prefix)
+                second = self.part(2, 2, gguf_model(meta, [("blk.0.attn_k.weight", 4096)]), prefix)
+                model = merge_split(read_gguf(first))
+                self.assertEqual((model.split_parts, model.split_mismatched), ([first], [second]))
+                self.assertEqual(model.tensor_bytes, 2048)
+
+    def test_part_whose_name_and_number_disagree_is_not_merged(self):
+        first, _second = self.write_qwen4_split()
+        beyond = os.path.join(self.dir, "Qwen4-UD-Q4_K_XL-00003-of-00002.gguf")
+        renamed = os.path.join(self.dir, "Other-00002-of-00002.gguf")
+        for path, meta in ((beyond, split_meta(2, 2, 5)), (renamed, split_meta(0, 2, 5))):
+            with self.subTest(os.path.basename(path)):
+                with open(path, "wb") as f:
+                    f.write(gguf_model({**LLM_META, **meta}, [("blk.0.attn_q.weight", 1024)]))
+                info = read_gguf(path)
+                self.assertIs(merge_split(info), info)
+        self.assertEqual(merge_split(read_gguf(first)).split_parts[0], first)
+
+    def test_merged_model_is_cached_until_a_part_changes(self):
+        first, second = self.write_qwen4_split()
+        self.assertIs(merge_split(read_gguf(first)), merge_split(read_gguf(second)))
+        with open(second, "ab") as f:
+            f.write(b"\0" * 32)
+        self.assertEqual(merge_split(read_gguf(first)).file_size,
+                         os.path.getsize(first) + os.path.getsize(second))
+
+    def test_split_key_names_the_first_part_without_reading_the_others(self):
+        first, second = self.write_qwen4_split()
+        info = read_gguf(second)
+        os.remove(first)
+        self.assertEqual(split_key(info), first)
+        path = os.path.join(self.dir, "model.gguf")
+        with open(path, "wb") as f:
+            f.write(gguf_model(LLM_META, [("blk.0.attn_q.weight", 1024)]))
+        self.assertIsNone(split_key(read_gguf(path)))
+
+    def test_single_file_is_unchanged(self):
+        path = os.path.join(self.dir, "model.gguf")
+        with open(path, "wb") as f:
+            f.write(gguf_model(LLM_META, [("blk.0.attn_q.weight", 1024)]))
+        info = read_gguf(path)
+        self.assertIs(merge_split(info), info)
+        self.assertFalse(info.split_part)
 
 
 if __name__ == "__main__":

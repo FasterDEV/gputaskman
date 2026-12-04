@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-from .gguf import GgufInfo, is_gguf, read_gguf
+from .gguf import GgufInfo, is_gguf, merge_split, read_gguf, split_key
 from .procinfo import SECRET_FLAGS, MappedModel, ProcDetail, file_key, make_model, target_path
 
 MiB = 1 << 20
@@ -730,6 +730,8 @@ class Segment:
 class LlmView:
     models: list[GgufInfo] = field(default_factory=list)
     files: list[MappedModel] = field(default_factory=list)  # evidence for models[i] (same order)
+    # the files whose evidence files[i] combines: one, or the parts of a split model the process was seen using
+    source_files: list[list[str]] = field(default_factory=list)
     other_files: list[MappedModel] = field(default_factory=list)
     flags: dict = field(default_factory=dict)
     server: ServerInfo | None = None
@@ -757,6 +759,18 @@ class LlmView:
         if f and f.kind_hint:
             return f.kind_label
         return g.kind + (f" ({g.decision_type})" if g.decision_type else "")
+
+    def observed_files(self, i: int) -> list[str]:
+        """The files models[i]'s evidence was seen on. A split model is named by its first part, which the
+        process need not have been seen using."""
+        if i < len(self.source_files):
+            return self.source_files[i]
+        return [self.files[i].path] if i < len(self.files) else [self.models[i].path]
+
+    def file_label(self, i: int) -> str:
+        paths = self.observed_files(i)
+        more = len(paths) - 1
+        return os.path.basename(paths[0]) + (f" +{more} part{'s' if more > 1 else ''}" if more else "")
 
 
 def gb(n: float) -> str:
@@ -813,13 +827,20 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
                 if om["name"] in names:
                     f.add_source("api")
                     matched.append(om)
-    lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
-    primary = [f for f in files if f.has_model_evidence and f.kind not in SIDE_KINDS]
-    if lms and lms.models_complete and len(lms.models) == 1 and len(primary) == 1:
-        # LM Studio keys don't map to paths; only pair a complete one-to-one listing.
-        primary[0].add_source("api")
-        matched.append(lms.models[0])
     return matched
+
+
+def _match_lmstudio(v: LlmView, server: ServerInfo | None, host: ServerInfo | None) -> list[dict]:
+    """LM Studio keys don't map to paths; only pair a complete one-to-one listing. A split model is one model."""
+    lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
+    if not lms or not lms.models_complete or len(lms.models) != 1:
+        return []
+    primary = [f for g, f in zip(v.models, v.files) if g.kind not in SIDE_KINDS]
+    primary += [f for f in v.other_files if f.has_model_evidence and f.kind not in SIDE_KINDS]
+    if len(primary) != 1:
+        return []
+    primary[0].add_source("api")
+    return [lms.models[0]]
 
 
 def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | None,
@@ -856,16 +877,43 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.notes.append("Foundry Local daemon signature only; no unambiguous loaded-model API report is available.")
     files = [dataclasses.replace(m, sources=list(m.sources)) for m in d.models]  # cached details stay untouched
     matched = _merge_api(files, server, host, d.pid)
+    split_models: dict[object, int] = {}  # first part's file key -> index in v.models
     for m in files:
         if not m.has_model_evidence:
             v.other_files.append(m)
             continue
         g = read_gguf(m.path) if m.gguf else None
+        if g is not None and g.error:
+            v.notes.append(f"{os.path.basename(m.path)}: the GGUF header could not be read ({g.error}); "
+                           "it adds no weights or KV-cache estimate.")
+        first = split_key(g) if g is not None else None
+        if first is not None:
+            key = file_key(first)
+            if key in split_models:  # another part of a model already listed: its evidence counts for the model
+                i = split_models[key]
+                for source in m.sources:
+                    v.files[i].add_source(source)
+                v.source_files[i].append(m.path)
+                continue
+            split_models[key] = len(v.models)
+            g = merge_split(g)  # one entry for the whole model, whichever of its part files this is
         if g is not None and not g.error:
             v.models.append(g)
             v.files.append(m)
+            v.source_files.append([m.path])
         else:
             v.other_files.append(m)
+    matched += _match_lmstudio(v, server, host)
+    for i, g in enumerate(v.models):
+        if g.split_parts:  # the parts the process was seen using, in part order (the numbers are zero-padded)
+            v.source_files[i].sort(key=os.path.basename)
+        if g.split_part and not g.split_complete:
+            names = [os.path.basename(p) for p in g.split_mismatched]
+            left_out = (f"; {', '.join(names)} {'is' if len(names) == 1 else 'are'} left out because "
+                        f"{'its' if len(names) == 1 else 'their'} split.no or split.count does not match"
+                        if names else "")
+            v.notes.append(f"Split GGUF: {max(len(g.split_parts), 1)} of {g.split_count} part files found next to "
+                           f"{os.path.basename(g.path)}{left_out}; model size and weights cover only the parts found.")
 
     if not log_path and v.flags.get("log_file"):
         log_path = target_path(d.pid, v.flags["log_file"])  # --log-file is relative to the server's cwd

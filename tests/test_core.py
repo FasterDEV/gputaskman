@@ -30,7 +30,7 @@ from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
 from gputaskman.dxgi import Adapter
-from gputaskman.gguf import GgufInfo, read_gguf
+from gputaskman.gguf import GgufInfo, merge_split, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
 from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, is_gpu_device,
@@ -46,6 +46,7 @@ from gputaskman.report import to_dict, to_text
 from gputaskman.stores import ollama_names, store_name
 from gputaskman.tcc import TccAdapter
 from tools.capture_screenshots import for_publication
+from test_gguf import LLM_META, gguf_model, split_meta
 
 
 def native(path: str) -> str:
@@ -1657,6 +1658,116 @@ class ModelTests(unittest.TestCase):
         row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=GiB), ProcDetail(1, "llama-server.exe"),
                       LlmView(models=[main, ple]))
         self.assertEqual(row.inside, "Qwen4 0 ?, +per-layer embeddings")
+
+    def write_qwen4_split(self, directory: str) -> tuple[str, str]:
+        first, second = (os.path.join(directory, f"Qwen4-UD-Q4_K_XL-{i:05d}-of-00002.gguf") for i in (1, 2))
+        Path(first).write_bytes(gguf_model({**LLM_META, "general.name": "Qwen4", **split_meta(0, 2, 4)}, [
+            ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024), ("output.weight", 256)]))
+        Path(second).write_bytes(gguf_model(split_meta(1, 2, 4), [("per_layer_token_embd.weight", 8192)]))
+        return first, second
+
+    def test_split_model_parts_are_one_model_in_the_breakdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe", models=[
+                MappedModel(first, os.path.getsize(first), None, True, ["mapped", "cmdline"]),
+                MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertEqual([g.path for g in v.models], [first])
+        self.assertEqual(v.files[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(v.segments[0].label, "weights")
+        self.assertEqual(v.segments[0].bytes, 1024 + 1024 + 256)  # the per-layer table stays on the CPU
+        self.assertFalse([n for n in v.notes if "Weights need" in n])
+        row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=4096), d, v)
+        self.assertEqual(row.inside, "Qwen4 10496 ?")
+
+    def test_later_split_part_alone_names_the_whole_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertEqual([(g.path, g.name) for g in v.models], [(first, "Qwen4")])
+
+    def test_missing_split_part_is_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            os.remove(second)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(first, os.path.getsize(first), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertIn("Split GGUF: 1 of 2 part files found", " ".join(v.notes))
+
+    def test_file_that_is_not_a_part_of_the_split_is_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            Path(second).write_bytes(gguf_model({}, [("blk.0.attn_k.weight", 4096)]))  # no split keys
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(first, os.path.getsize(first), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertIn(f"Split GGUF: 1 of 2 part files found next to {os.path.basename(first)}; "
+                      f"{os.path.basename(second)} is left out because its split.no or split.count does not match",
+                      " ".join(v.notes))
+
+    def test_split_model_is_merged_once_however_many_parts_are_mapped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [os.path.join(directory, f"Big-{i + 1:05d}-of-00004.gguf") for i in range(4)]
+            for i, path in enumerate(paths):
+                meta = {**LLM_META, **split_meta(0, 4, 4)} if i == 0 else split_meta(i, 4, 4)
+                Path(path).write_bytes(gguf_model(meta, [(f"blk.{i % 2}.ffn_up.weight", 1024)]))
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(path, 1024, None, True, ["mapped"]) for path in reversed(paths)])
+            with patch("gputaskman.llm.merge_split", wraps=merge_split) as merge:
+                v = build_view(d, 8192, 0, None)
+        self.assertEqual((merge.call_count, len(v.models)), (1, 1))
+        self.assertEqual(v.source_files, [paths])  # in part order, whichever part the process was seen using first
+
+    def test_part_seen_in_the_process_is_the_file_shown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        s = snapshot()
+        s.procs[0] = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=4096), d, v)
+        model = to_dict(s)["processes"][0]["llm"]["models"][0]
+        self.assertEqual((model["path"], model["source_files"], model["sources"]), (first, [second], ["mapped"]))
+        self.assertIn(f"{os.path.basename(second)}  evidence: in use (mapped)", to_text(s))
+        both = LlmView(models=v.models, files=v.files, source_files=[[first, second]])
+        self.assertEqual(both.file_label(0), f"{os.path.basename(first)} +1 part")
+
+    def test_lmstudio_confirms_a_split_model_as_one_model(self):
+        lms = ServerInfo("lmstudio", "http://127.0.0.1:1234", models=[{"name": "qwen4", "ctx": 32768}])
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (os.path.join(directory, f"Big-{i:05d}-of-00002.gguf") for i in (1, 2))
+            Path(first).write_bytes(gguf_model({**LLM_META, **split_meta(0, 2, 2)}, [("blk.0.attn_q.weight", 1024)]))
+            Path(second).write_bytes(gguf_model(split_meta(1, 2, 2), [("blk.1.attn_q.weight", 1024)]))
+            shards = [MappedModel(first, 1, None, True, ["mapped"], kind="LLM"),
+                      MappedModel(second, 1, None, True, ["mapped"], kind="model")]
+            v = build_view(ProcDetail(1, "lms", models=shards), 4096, 0, lms)
+            self.assertEqual((len(v.models), v.files[0].sources, v.n_ctx), (1, ["mapped", "api"], 32768))
+
+            _q1, q2 = self.write_qwen4_split(directory)
+            ple = MappedModel(q2, 1, None, True, ["mapped"], kind="per-layer embeddings")
+            v = build_view(ProcDetail(1, "lms", models=[ple]), 4096, 0, lms)
+            self.assertEqual((len(v.models), v.files[0].sources, v.n_ctx), (1, ["mapped", "api"], 32768))
+
+            solo = os.path.join(directory, "solo.gguf")
+            Path(solo).write_bytes(gguf_model(LLM_META, [("blk.0.attn_q.weight", 1024)]))
+            two = [MappedModel(solo, 1, None, True, ["mapped"], kind="LLM"), ple]
+            v = build_view(ProcDetail(1, "lms", models=two), 4096, 0, lms)
+            self.assertEqual(len(v.models), 2)  # one listed model, two loaded: no one-to-one match
+            self.assertFalse([f for f in v.files if "api" in f.sources])
+
+    def test_unreadable_split_metadata_is_a_note_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "bad-00001-of-00002.gguf")
+            Path(path).write_bytes(gguf_model({**LLM_META, "split.count": "two"}, [("blk.0.attn_q.weight", 1024)]))
+            v = build_view(ProcDetail(1, "llama-server.exe",
+                                      models=[MappedModel(path, 1024, None, True, ["mapped"])]), 4096, 0, None)
+        self.assertEqual(v.models, [])
+        self.assertIn("bad-00001-of-00002.gguf: the GGUF header could not be read (invalid split.count",
+                      " ".join(v.notes))
 
     def test_truncated_model_reports_error(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -235,6 +235,7 @@ def to_dict(s: Snapshot) -> dict:
                             "quant": g.quant, "layers": g.n_layers, "ctx_train": g.ctx_train,
                             "gpu_weight_bytes": g.gpu_weight_bytes(),
                             "sources": p.llm.files[i].sources if i < len(p.llm.files) else [],
+                            "source_files": p.llm.observed_files(i),
                             "store_name": p.llm.files[i].store_name if i < len(p.llm.files) else None}
                            for i, g in enumerate(p.llm.models)],
                 "segments": [dataclasses.asdict(x) for x in p.llm.segments],
@@ -392,7 +393,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             kind = p.llm.kind_label(i)
             ev = p.llm.files[i].evidence if i < len(p.llm.files) else ""
             out.append(f"   {kind}: {p.llm.label(i)}  [{g.arch}, {g.params_label} params, {g.quant}, {g.n_layers} layers, "
-                       f"ctx_train {g.ctx_train}]  {os.path.basename(g.path)}  evidence: {ev}")
+                       f"ctx_train {g.ctx_train}]  {p.llm.file_label(i)}  evidence: {ev}")
         for f in p.llm.other_files:
             kind = f", {f.kind_label}" if f.kind_label else ""
             out.append(f"   file: {f.store_name or f.path}  ({gb(f.size)}{kind})  evidence: {f.evidence}")

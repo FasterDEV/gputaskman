@@ -1113,6 +1113,12 @@ the runtime, and mapped files or command-line arguments identify candidate model
 and tensor offsets let it estimate weights and KV-cache costs; compatible runtime logs and local
 server APIs add allocated buffer sizes and live state. That can explain a llama.cpp process well,
 but a runtime DLL or filename alone does not prove which allocation contains which object.
+A model split into `-00001-of-0000N.gguf` parts is one model: metadata from the first part, tensors
+from every part, found by name as llama.cpp finds them. A file at a part's path whose `split.no` or
+`split.count` says it is another part, or no part, is left out and named in a note. The model is
+named by its first part; JSON `llm.models[].source_files` lists the part files the process was seen
+using, and `sources` combines their evidence. Input tables (`token_embd`,
+`per_layer_token_embd`) are not counted as GPU weights, because llama.cpp keeps them on the CPU.
 
 | Question | Evidence | Confidence / limitation |
 |---|---|---|
@@ -1329,7 +1335,7 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Windows TCC/MCDM discovery (NVML init, device count, one driver-model read per GPU, shutdown) | First call in 15 fresh processes on the same machine, one WDDM GPU: median 37.6 ms, 27.8-43.8 ms. About 15 ms of that is the first `nvmlInit` (it loads `nvml.dll`), which NVML readings pay anyway; the added cost is one extra init-to-shutdown cycle, median 20.7 ms (13.3-30.3 ms). Later calls are cached (about 3 µs). A TCC GPU adds PCI, name and memory reads, which are unmeasured (no TCC hardware here) | Once per process on Windows, including `--list-gpus`; never repeated while running |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
 | Model-path argument fallback | 0.14 ms median / 0.20 ms max for 256 non-model arguments; 5.51 / 6.58 ms for 16 local GGUF paths; 0.18 / 0.62 ms for 16 missing paths (30 warm reads, Windows 11 build 26340, x64, Python 3.13.17; synthetic files, no GPU workload). First 16-file call: 7.74 ms | Same cached scan cadence as memory maps; at most 256 tokens and 16 candidate paths, no directory walk or full GGUF headers. Counts bound work, not synchronous filesystem latency; other platforms and network filesystems unmeasured |
-| GGUF header, model-store manifests | ms, cached | Once per file / every 60 s |
+| GGUF header, model-store manifests | ms, cached. A split model's parts are joined once per refresh from cached headers, and the joined model is cached until a part changes: `build_view` takes 0.30-0.39 ms (median) with 2 parts and 2.4-2.8 ms with 16 parts, all mapped (synthetic files, three series of 200 runs; Windows 11, Python 3.13) | Once per file / every 60 s |
 | Local API probes | ms, local only | llama-server `/v1/models` only when its model path changes |
 | vLLM `/v1/models` | 1.32 ms median, 21.36 ms max in 30 loopback fixture GETs; cached lookup ~0.0004 ms (Windows 11 build 28000, ARM64; no vLLM runtime/GPU workload) | One GET, 0.5 s timeout and 4 MiB response cap; success cached 3 s, misses/401 cached 30 s. No redirects; actual Linux/vLLM latency unmeasured |
 | vLLM `/metrics` gauges and token counters | Whole probe (`/v1/models` + `/metrics` + both parses) 1.80 ms median, 1.92 ms max in 30 loopback runs; `/metrics` GET alone 0.48 ms median; on a constructed 49 KB, 511-line exposition (all counters, 16 histograms), the gauge parse is 0.41 ms and the token-counter parse 0.40 ms median (Fedora Linux 45, i7-10850H, Python 3.13.18; no vLLM runtime/GPU workload) | One extra keyless GET inside the same cached probe, only after `/v1/models` succeeds; same timeout, cap, no redirects. Token rates add no request. Real vLLM payload size and latency unmeasured |
