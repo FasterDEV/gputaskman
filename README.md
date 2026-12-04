@@ -47,6 +47,19 @@ or `pipx upgrade gputaskman`; `gputaskman --version` shows what you have, and th
 under the GPU panel. Each [release](https://github.com/shanselman/gputaskman/releases) lists what
 changed. For Windows without Python, use the portable download below.
 
+## Homebrew (macOS and Linux)
+
+The Homebrew formula uses an isolated Python environment and works with Homebrew on macOS and Linux,
+including Linuxbrew under WSL2:
+
+```sh
+brew tap shanselman/gputaskman https://github.com/shanselman/gputaskman
+brew install shanselman/gputaskman/gputaskman
+```
+
+Upgrade with `brew upgrade gputaskman`. The formula follows tagged PyPI releases; Homebrew still
+requires the supported GPU driver for device telemetry.
+
 ## Portable Windows download
 
 The [Releases page](https://github.com/shanselman/gputaskman/releases) is where tagged builds
