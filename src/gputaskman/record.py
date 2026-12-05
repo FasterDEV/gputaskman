@@ -8,13 +8,16 @@ import time
 from contextlib import ExitStack, contextmanager
 
 from .report import to_json_dict
+from .vllm_endpoints import EndpointSampler
 
 
-def make_sample(collect, system=None):
+def make_sample(collect, system=None, *, vllm_endpoints: EndpointSampler | None = None):
     """A callable returning one record: exactly the object --json prints, so every saved line is a normal snapshot."""
 
     def sample() -> dict:
         snapshot = collect()
+        if vllm_endpoints:
+            snapshot.vllm_endpoints = vllm_endpoints.sample()
         host, error = None, None
         if system is not None:
             try:
@@ -64,7 +67,7 @@ def append_to(path: str):
 
 
 @contextmanager
-def source(gpu: int, *, host: bool = True, system: bool = True):
+def source(gpu: int, *, host: bool = True, system: bool = True, vllm_endpoints: EndpointSampler | None = None):
     """Sample the way the TUI does and yield a sample() callable.
 
     Scanning is budgeted like the TUI's, and on Windows a GPU that is disabled and re-enabled is rediscovered:
@@ -104,4 +107,4 @@ def source(gpu: int, *, host: bool = True, system: bool = True):
             except Exception:
                 pass  # each record carries the reason if it still fails
         time.sleep(1.0)  # engine utilization is a rate; needs two samples
-        yield make_sample(collect, read_system if system else None)
+        yield make_sample(collect, read_system if system else None, vllm_endpoints=vllm_endpoints)

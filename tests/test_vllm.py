@@ -16,12 +16,14 @@ import psutil
 from textual.widgets import Static
 
 from gputaskman.app import GpuTaskManager
-from gputaskman.collector import Collector
-from gputaskman.llm import (ServerInfo, ServerProber, TokenSample, build_view, probe_server, vllm_metrics,
+from gputaskman.collector import Collector, Snapshot
+from gputaskman.llm import (UNAUTHORIZED, ServerInfo, ServerProber, TokenSample, build_view, probe_server, vllm_metrics,
                             vllm_models, vllm_rate_text, vllm_token_counters, vllm_token_rates)
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector, classify
 from gputaskman.report import to_dict, to_text
+from gputaskman.record import make_sample
+from gputaskman.vllm_endpoints import EndpointSampler, endpoint_mappings
 
 MiB = 1 << 20
 LAUNCH = ["vllm", "serve", "org/model"]
@@ -114,6 +116,93 @@ def chain(details, parents):
         node.create_time.return_value = details[pid].create_time
         node.parent.return_value = nodes.get(parents.get(pid))
     return nodes
+
+
+class VllmEndpointTests(unittest.TestCase):
+    def setUp(self):
+        namespace = patch("gputaskman.linux.in_child_pid_namespace", return_value=False)
+        self.namespace = namespace.start()
+        self.addCleanup(namespace.stop)
+        process = patch("gputaskman.vllm_endpoints.psutil.Process")
+        self.process = process.start()
+        self.addCleanup(process.stop)
+        self.process.return_value = Mock(create_time=Mock(return_value=12.0),
+                                         is_running=Mock(return_value=True), status=Mock(return_value="running"))
+
+    def test_rejects_non_loopback_and_duplicate_mappings(self):
+        self.assertEqual(endpoint_mappings(["1=http://127.0.0.1:8000", "2=http://127.0.0.1:8001/"]),
+                         {1: 8000, 2: 8001})
+        for values in (["0=http://127.0.0.1:8000"], ["1=http://localhost:8000"],
+                       ["1=http://127.0.0.1:65536"], ["1=http://127.0.0.1:8000/metrics"],
+                       ["1=http://127.0.0.1:8000@elsewhere"], ["1=https://127.0.0.1:8000"],
+                       ["1=http://127.0.0.1:8000", "1=http://127.0.0.1:8001"],
+                       ["1=http://127.0.0.1:8000", "2=http://127.0.0.1:08000"]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                endpoint_mappings(values)
+
+    def test_multiple_endpoints_keep_telemetry_separate_from_gpu_bytes(self):
+        with listener(metrics=METRICS) as (first, seen_first), listener(
+                metrics=METRICS.replace("3.0", "5.0")) as (second, seen_second):
+            sampler = EndpointSampler({10: first, 20: second})
+            s = Snapshot(1, None, [], None, "", "", 1000, 321, None)
+            baseline = to_dict(s)
+            recorded = make_sample(lambda: s, vllm_endpoints=sampler)()
+            readings = recorded.pop("vllm_endpoints")
+            self.assertEqual(recorded, baseline)
+            self.assertEqual([r["host_pid"] for r in readings], [10, 20])
+            self.assertEqual([r["server"]["requests_running"] for r in readings], [3, 5])
+            for r in readings:
+                self.assertEqual(r["association"], "user-supplied")
+                self.assertIsNone(r["unavailable_reason"])
+                self.assertEqual(r["server"]["requests_waiting"], 0)
+            self.assertEqual(to_dict(s)["vllm_endpoints"], readings)
+            self.assertIn("user-supplied association", to_text(s))
+            rendered = "\n".join(line.plain for line in GpuTaskManager().render_device(s).renderables)
+            self.assertIn("user-supplied association", rendered)
+            self.assertIn("runtime-reported", rendered)
+            sampler.sample()  # cached success makes no additional GETs
+        self.assertEqual(seen_first, [("/v1/models", None), ("/metrics", None)])
+        self.assertEqual(seen_second, seen_first)
+
+    def test_failed_models_prevents_metrics_and_failed_metrics_stays_unknown(self):
+        models = {"data": [{"id": "org/model"}]}
+        cases = [
+            ([None], "unreachable"),
+            ([UNAUTHORIZED], "/v1/models returned HTTP 401"),
+            ([{"data": []}], "usable model IDs"),
+            ([models, UNAUTHORIZED], "/metrics returned HTTP 401"),
+            ([models, None], "/metrics is unreachable"),
+            ([models, METRICS.replace("org/model", "other")], "single advertised model"),
+        ]
+        for responses, expected in cases:
+            with self.subTest(expected=expected), patch("gputaskman.llm._get", side_effect=responses) as get:
+                reading, = EndpointSampler({10: 8000}).sample()
+                self.assertIn(expected, reading.unavailable_reason)
+                if len(responses) == 1:
+                    get.assert_called_once_with("http://127.0.0.1:8000/v1/models")
+                    self.assertIsNone(reading.server)
+                else:
+                    self.assertEqual(get.call_count, 2)
+                    self.assertIsNone(reading.server.requests_running)
+                    self.assertIsNone(reading.server.kv_cache_usage)
+
+    def test_refuses_gone_and_reused_pid_even_with_cached_result(self):
+        sampler = EndpointSampler({10: 8000})
+        with patch("gputaskman.llm._get", side_effect=[{"data": [{"id": "org/model"}]}, METRICS]) as get:
+            self.assertIsNotNone(sampler.sample()[0].server)
+            self.process.side_effect = psutil.NoSuchProcess(10)
+            self.assertEqual(sampler.sample()[0].unavailable_reason, "process is gone")
+            self.process.side_effect = None
+            self.process.return_value.create_time.return_value = 13.0
+            self.assertIn("PID was reused", sampler.sample()[0].unavailable_reason)
+            self.assertEqual(get.call_count, 2)
+
+    def test_refuses_to_resolve_host_pid_in_another_namespace(self):
+        with patch("gputaskman.vllm_endpoints.sys.platform", "linux"), patch("gputaskman.llm._get") as get:
+            self.namespace.return_value = True
+            self.assertIn("host PID namespace unavailable", EndpointSampler({10: 8000}).sample()[0].text())
+        self.process.assert_not_called()
+        get.assert_not_called()
 
 
 class VllmTests(unittest.TestCase):

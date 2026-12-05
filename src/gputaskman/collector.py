@@ -16,6 +16,7 @@ from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDO
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
 from .llm import LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled
+from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
 from .pdh import ENGINE_UNAVAILABLE_REASON, ProcGpu
@@ -142,6 +143,8 @@ class Snapshot:
     counter_adapter_matched: bool | None = None  # Windows PDH LUID matched the selected DXGI adapter
     process_memory_available: bool = True
     nv_lost: bool = False  # NVML faulted for this GPU after a disable/re-enable; restart restores it
+    vllm_endpoints: list[EndpointReading] = field(default_factory=list)
+
     @property
     def host_data(self) -> bool:
         return self.host_status.startswith("ok")

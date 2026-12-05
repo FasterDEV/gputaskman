@@ -10,6 +10,22 @@ import time
 from . import __version__
 
 
+def _add_vllm_endpoint_arg(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--vllm-endpoint", action="append", metavar="HOST_PID=http://127.0.0.1:PORT",
+                    help="read vLLM server metrics for a user-supplied host PID mapping (repeatable)")
+
+
+def _vllm_endpoint_sampler(ap: argparse.ArgumentParser, values: list[str] | None):
+    if values:
+        from .vllm_endpoints import EndpointSampler, endpoint_mappings
+
+        try:
+            return EndpointSampler(endpoint_mappings(values))
+        except ValueError as error:
+            ap.error(str(error))
+    return None
+
+
 def diff_main(argv: list[str]) -> None:
     import json
 
@@ -104,7 +120,9 @@ def record_main(argv: list[str]) -> None:
     ap.add_argument("--no-host", action="store_true",
                     help="WSL: don't read Windows host GPU counters through interop (WSL VM total, Windows apps)")
     ap.add_argument("--no-system", action="store_true", help="don't sample system RAM/CPU: no system section in the records")
+    _add_vllm_endpoint_arg(ap)
     args = ap.parse_args(argv)
+    endpoints = _vllm_endpoint_sampler(ap, args.vllm_endpoint)
     if args.gpu < 0:
         ap.error("--gpu must be a non-negative index")
     if not math.isfinite(args.interval) or args.interval <= 0:
@@ -122,7 +140,8 @@ def record_main(argv: list[str]) -> None:
         ap.error(f"cannot write {args.output}: {error}")
     count = 0
     try:
-        with out, source(args.gpu, host=not args.no_host, system=not args.no_system) as sample:
+        with out, source(args.gpu, host=not args.no_host, system=not args.no_system,
+                         vllm_endpoints=endpoints) as sample:
             span = f" for {args.duration:g} s" if args.duration is not None else ""
             print(f"Recording GPU {args.gpu} every {args.interval:g} s{span} to {args.output}; "
                   "press Ctrl+C to stop.", file=sys.stderr)
@@ -182,7 +201,9 @@ def main() -> None:
                     help="don't sample system RAM/CPU: no TUI panel or RAM/CPU%% columns, no system section in --once/--json")
     ap.add_argument("-i", "--interval", type=float, default=1.0, help="refresh seconds (default 1)")
     ap.add_argument("--version", action="version", version=f"gputaskman {__version__}")
+    _add_vllm_endpoint_arg(ap)
     args = ap.parse_args()
+    endpoints = _vllm_endpoint_sampler(ap, args.vllm_endpoint)
     if args.gpu is not None and args.gpu < 0:
         ap.error("--gpu must be a non-negative index")
     if not math.isfinite(args.interval) or args.interval <= 0:
@@ -246,6 +267,8 @@ def main() -> None:
                     sampler, system_error = None, f"{type(error).__name__}: {error}"
             time.sleep(1.0)  # engine utilization is a rate; needs two samples
             snapshot = c.sample()
+            if endpoints:
+                snapshot.vllm_endpoints = endpoints.sample()
             if sampler:
                 try:
                     system = sampler.sample()
@@ -258,4 +281,5 @@ def main() -> None:
 
     from .app import GpuTaskManager
 
-    GpuTaskManager(gpu_index=args.gpu, interval=args.interval, host=not args.no_host, system=not args.no_system).run()
+    GpuTaskManager(gpu_index=args.gpu, interval=args.interval, host=not args.no_host, system=not args.no_system,
+                   vllm_endpoints=endpoints).run()

@@ -1333,6 +1333,7 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Local API probes | ms, local only | llama-server `/v1/models` only when its model path changes |
 | vLLM `/v1/models` | 1.32 ms median, 21.36 ms max in 30 loopback fixture GETs; cached lookup ~0.0004 ms (Windows 11 build 28000, ARM64; no vLLM runtime/GPU workload) | One GET, 0.5 s timeout and 4 MiB response cap; success cached 3 s, misses/401 cached 30 s. No redirects; actual Linux/vLLM latency unmeasured |
 | vLLM `/metrics` gauges and token counters | Whole probe (`/v1/models` + `/metrics` + both parses) 1.80 ms median, 1.92 ms max in 30 loopback runs; `/metrics` GET alone 0.48 ms median; on a constructed 49 KB, 511-line exposition (all counters, 16 histograms), the gauge parse is 0.41 ms and the token-counter parse 0.40 ms median (Fedora Linux 45, i7-10850H, Python 3.13.18; no vLLM runtime/GPU workload) | One extra keyless GET inside the same cached probe, only after `/v1/models` succeeds; same timeout, cap, no redirects. Token rates add no request. Real vLLM payload size and latency unmeasured |
+| User-supplied vLLM endpoint | 0.50 ms median, 7.07 ms max over 30 fresh loopback fixture samples (macOS arm64, Python 3.13.18; no vLLM runtime/GPU workload) | Opt-in, per mapping. Checks process identity, then up to two keyless GETs with 0.5 s timeout each. Successful readings cached for 3 s and unavailable endpoints for 30 s; the process is still checked on cache hits |
 | Foundry Local `/models/loaded` | 7.37 ms median, 15.93 ms max in 10 warm reads; first read 9.04 ms (Windows 11 ARM64 build 28000.3231, Snapdragon X2 Elite / Adreno X2-85, driver 32.0.163.2, Foundry Local 0.14.0 with Phi-3.5-mini loaded) | One GET to the daemon's own listener, 0.5 s timeout and 4 MiB response cap; success cached 3 s, misses/401 cached 30 s. No redirects, catalog requests or inference |
 | `psutil.open_files()` | 0.6-2.5 s per process | Never |
 | AMD, Intel, and Mali on Linux: DRM fdinfo scan (`readlink` every fd, read fdinfo of `/dev/dri` ones) | ~9 ms for ~8,000 fds (AMD, Linux desktop; Intel and Mali not measured) | Every refresh, only when a DRM card is shown; listing fds is bounded to 50 ms in the TUI and resumes next refresh, known GPU fds are still read |
@@ -1419,6 +1420,23 @@ when every sample names one `engine` and one `model_name`, and that name is one 
 IDs: vLLM labels metrics with the first `--served-model-name`, while `/v1/models` lists every alias.
 A reported 0 stays 0; a missing, duplicated, malformed or out-of-range value, or a refused or
 unreadable `/metrics`, stays unknown (`null`) without affecting the model IDs.
+
+For vLLM containers with host-published ports, run the monitor on the host and give one
+`--vllm-endpoint HOST_PID=http://127.0.0.1:PORT` per instance. Use the vLLM process's host
+PID and its published loopback port. The option works in the TUI, with `--once` or `--json`,
+and after `gputaskman record`. For example:
+
+```sh
+gputaskman --vllm-endpoint 1234=http://127.0.0.1:8000 --vllm-endpoint 5678=http://127.0.0.1:8001
+```
+
+These are **user-supplied associations**. The monitor checks that the host PID is live and
+that `/v1/models` advertises the model before reading `/metrics`. It uses keyless loopback
+GETs and requires a distinct PID and port for each mapping. The readings appear separately
+in the TUI and under `vllm_endpoints` in JSON and recordings. They describe the server's
+runtime and do not contribute to GPU memory totals. An unavailable process, reused PID, or
+failed endpoint has an explicit reason and unknown metrics. Update the mapping and restart
+after a PID changes. Containerized vLLM on GPU hardware has not been validated for this path.
 
 The same response also gives `vllm:prompt_tokens_total` and `vllm:generation_tokens_total`, with the
 same identity rules. Token rates (`prompt_tok_s`, `gen_tok_s`) are derived between two fresh probes of
