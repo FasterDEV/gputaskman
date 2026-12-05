@@ -167,8 +167,10 @@ bare-metal Linux on a laptop with an RTX 4050 Laptop GPU plus an AMD Phoenix iGP
 Asahi Linux on an M2 MacBook Air (`asahi` driver, no fdinfo: GPU detection, holder listing, the `~` mapped-memory estimate and the devicetree max clock) was validated by a contributor; its SMC GPU temperature/power lookup is fixture-only.
 Intel i915 (an Arc A770 with resizable BAR plus a UHD 730) was validated by a contributor, not repeated by
 the maintainer. So was an NVIDIA P102-100 in TCC mode on Windows (detection, telemetry, and per-process
-VRAM matching `nvidia-smi`), and Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fixed 1 GiB D3D12
-allocation moved the adapter counter, `nvidia-smi`, and its own process row by that amount).
-Not yet validated on hardware: systems with two discrete GPUs, multi-GPU on Windows, Intel `xe` and Arc cards
+VRAM matching `nvidia-smi`), Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fixed 1 GiB D3D12
+allocation moved the adapter counter, `nvidia-smi`, and its own process row by that amount), and
+Windows 11 with two Radeon AI PRO R9700 GPUs (WDDM; one llama-server split across both had a row
+with measured VRAM on each GPU).
+Not yet validated on hardware: two discrete GPUs on Linux, two NVIDIA GPUs on Windows, Intel `xe` and Arc cards
 without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
 README.

@@ -788,8 +788,14 @@ share depends on it.
 Live check on a mixed-vendor Linux laptop (RTX 4050 Laptop GPU through NVML, AMD Phoenix iGPU
 through DRM; CachyOS, kernel 7.3.3): both GPUs got their own header and charts, and the compositor
 had a separate row on each GPU (measured on the NVIDIA one, `n/a` on the iGPU, where it opened
-`/dev/dri/card*` and root-owned holders can't be ruled out without root). Systems with two
-discrete GPUs, and multi-GPU on Windows, are **not yet validated**.
+`/dev/dri/card*` and root-owned holders can't be ruled out without root).
+Live check on Windows, reported by a contributor and not repeated by the maintainer: Windows 11 with
+two Radeon AI PRO R9700 GPUs (driver 32.0.23033.1002) plus an Intel UHD 770, and one llama.cpp
+b12966 server split across both Radeons with `--tensor-split 50,50`. Each GPU got its own header,
+and the server had a row with measured VRAM on each Radeon (27.07 and 23.62 GB). Its 25.76 GB of
+weights were compared with the 50.69 GB it held on both, so no "Weights need" note appeared, and the
+inspector's estimated shares were 13.76 and 12.00 GB. Two discrete GPUs on Linux, and two NVIDIA
+GPUs on Windows, are **not yet validated**.
 On Windows, the live TUI checks DXGI adapter topology every five seconds in the existing
 sampling worker (or on the next sample with a longer interval). Removed adapters retain their
 session GPU number with unavailable readings; surviving adapters keep their collectors and
