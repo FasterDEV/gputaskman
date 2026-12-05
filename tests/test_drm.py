@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -546,6 +547,20 @@ class ParseTests(unittest.TestCase):
     def test_parse_fdinfo_non_drm(self):
         self.assertIsNone(drm.parse_fdinfo("pos:\t0\nflags:\t02\nmnt_id:\t28\n"))
 
+    def test_radeon_fdinfo_counters_remain_unknown(self):
+        info = drm.parse_fdinfo(
+            "drm-driver:\tradeon\n"
+            "drm-client-id:\t7\n"
+            "drm-pdev:\t0000:01:00.0\n"
+            "drm-resident-vram:\t8 MiB\n"
+            "drm-engine-gfx:\t100 ns\n"
+        )
+        self.assertEqual(info["driver"], "radeon")
+        self.assertIsNone(info["vram"])
+        self.assertIsNone(info["gtt"])
+        self.assertIsNone(info["shared"])
+        self.assertIsNone(info["engines"])
+
     def test_parse_fdinfo_resident_fallback(self):
         info = drm.parse_fdinfo(
             "drm-driver:\tamdgpu\n"
@@ -634,6 +649,39 @@ class CardsTests(unittest.TestCase):
             self.assertEqual(adapters[1].shared_system, 3 * GiB)
             self.assertFalse(any(a.software for a in adapters))
 
+    def test_radeon_cards_are_detected_without_memory_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = _make_card(root, "card0", "0000:01:00.0", 0x1002, 0x9640, 512 * MiB,
+                             driver="radeon", gtt=2 * GiB, apu=True)
+            (dev / "mem_info_vram_used").write_text(str(256 * MiB))
+
+            (card,) = drm.cards(str(root / "drm"))
+            (adapter,) = drm.adapters([card])
+
+            self.assertEqual(card.driver, "radeon")
+            self.assertEqual(card.vram_total, 0)
+            self.assertEqual(adapter.dedicated_vram, 0)
+            self.assertEqual(adapter.shared_system, 0)
+
+    def test_radeon_adapter_counters_ignore_untrusted_memory_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            radeon = _make_card(root, "card0", "0000:01:00.0", 0x1002, 0x9640, 512 * MiB,
+                                driver="radeon", gtt=2 * GiB)
+            amd = _make_card(root, "card1", "0000:02:00.0", 0x1002, 0x7550, 16 * GiB)
+            for dev in (radeon, amd):
+                (dev / "mem_info_vram_used").write_text(str(256 * MiB))
+                (dev / "mem_info_gtt_used").write_text(str(128 * MiB))
+            found = drm.cards(str(root / "drm"))
+            counters = drm.DrmCounters(found, proc=str(root / "proc"))
+            readings = counters._adapters()
+            by_driver = {card.driver: readings[card.key] for card in found}
+            self.assertIsNone(by_driver["radeon"].dedicated)
+            self.assertIsNone(by_driver["radeon"].shared)
+            self.assertEqual(by_driver["amdgpu"].dedicated, 256 * MiB)
+            self.assertEqual(by_driver["amdgpu"].shared, 128 * MiB)
+
 
 class ReadDeviceTests(unittest.TestCase):
     def test_read_device(self):
@@ -687,6 +735,101 @@ class ReadDeviceTests(unittest.TestCase):
             self.assertEqual(d.pcie_width, 16)
             self.assertIsNone(d.enc)
             self.assertIsNone(d.dec)
+
+    def test_radeon_reports_only_hwmon_temperature_and_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / "card0" / "device"
+            dev.mkdir(parents=True)
+            (dev / "mem_info_vram_total").write_text(str(16 * GiB))
+            (dev / "mem_info_vram_used").write_text(str(3 * GiB))
+            (dev / "gpu_busy_percent").write_text("42\n")
+            hwmon = dev / "hwmon" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            (hwmon / "temp1_input").write_text("57000\n")
+            (hwmon / "freq1_input").write_text("270000000\n")
+
+            card = _card(dev, "0000:01:00.0", name="AMD Radeon HD 7660G")
+            card.driver = "radeon"
+            d = drm.read_device(card, 0)
+
+            self.assertEqual(d.source, "AMD sysfs")
+            self.assertEqual((d.temp, d.gfx_clock), (57, 270))
+            self.assertIsNone(d.mem_total)
+            self.assertIsNone(d.mem_used)
+            self.assertIsNone(d.util_gpu)
+            self.assertIsNone(d.util_mem)
+            self.assertIsNone(d.power_w)
+            self.assertIsNone(d.mem_clock)
+
+            (hwmon / "temp1_input").write_text("bad\n")
+            (hwmon / "freq1_input").write_text("0\n")
+            d = drm.read_device(card, 0)
+            self.assertIsNone(d.temp)
+            self.assertEqual(d.gfx_clock, 0)
+            (hwmon / "freq1_input").unlink()
+            self.assertIsNone(drm.read_device(card, 0).gfx_clock)
+
+    def test_radeon_collector_reports_unknown_memory_and_displays_hwmon(self):
+        from gputaskman import collector, report
+        from gputaskman.app import GpuTaskManager
+        from gputaskman.procinfo import ProcDetail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = _make_card(root, "card0", "0000:01:00.0", 0x1002, 0x9640, 512 * MiB,
+                             driver="radeon", gtt=2 * GiB)
+            (dev / "mem_info_vram_used").write_text(str(256 * MiB))
+            (dev / "mem_info_gtt_used").write_text(str(128 * MiB))
+            hwmon = dev / "hwmon" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            (hwmon / "temp1_input").write_text("57000\n")
+            (hwmon / "freq1_input").write_text("270000000\n")
+            proc = root / "proc"
+            proc.mkdir()
+            _write_fd(proc, 10, 3, "drm-driver:\tradeon\ndrm-client-id:\t7\n"
+                                  "drm-pdev:\t0000:01:00.0\ndrm-resident-vram:\t8 MiB\n"
+                                  "drm-engine-gfx:\t100 ns\n")
+            counters = drm.DrmCounters(drm.cards(str(root / "drm")), proc=str(proc))
+            wrapper = SimpleNamespace(drm=counters, sample=counters.sample, close=counters.close)
+            inspector = Mock()
+            inspector.get.return_value = ProcDetail(pid=10, name="graphics-app")
+            with (patch.object(collector, "BACKEND", "nvml"),
+                  patch.object(collector, "GpuCounters", return_value=wrapper),
+                  patch.object(collector, "Nvml"),
+                  patch.object(collector, "AmdSmi"),
+                  patch.object(collector, "Adl"),
+                  patch.object(collector, "ProcInspector", return_value=inspector),
+                  patch.object(collector.os, "uname", return_value=SimpleNamespace(release="test"), create=True)):
+                monitor = collector.Collector(adapters=drm.adapters(counters.cards), host=False)
+                try:
+                    snap = monitor.sample()
+                finally:
+                    monitor.close()
+
+            data = json.loads(report.dump(snap, as_json=True))
+            self.assertEqual(data["backend"], "drm")
+            for key in ("vram_total", "vram_used", "shared_used", "attributed"):
+                self.assertIsNone(data[key])
+            self.assertIsNone(data["adapter"]["dedicated_vram"])
+            self.assertIsNone(data["adapter"]["shared_system"])
+            self.assertEqual(len(data["processes"]), 1)
+            process = data["processes"][0]
+            self.assertEqual(process["name"], "graphics-app")
+            self.assertFalse(process["vram_attributed"])
+            self.assertIsNone(process["vram_bytes"])
+            self.assertIsNone(process["gpu_pct"])
+            self.assertEqual(data["device"]["driver_model"], "radeon")
+            self.assertEqual((data["device"]["temp"], data["device"]["gfx_clock"]), (57, 270))
+            self.assertIsNone(data["device"]["util_gpu"])
+            self.assertIn("per-process GPU memory and load attribution are unavailable", data["counter_status"])
+
+            text = report.dump(snap, as_json=False)
+            self.assertIn("VRAM N/A / N/A", text)
+            self.assertIn("gfx 270 MHz", text)
+            self.assertIn(data["counter_status"], text)
+            tui = "\n".join(line.plain for line in GpuTaskManager().render_device(snap).renderables)
+            self.assertIn("gfx 270 MHz", tui)
+            self.assertIn(data["counter_status"], tui)
 
     def test_cpu_package_temp_prefers_package_id_0(self):
         with tempfile.TemporaryDirectory() as tmp:

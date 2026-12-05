@@ -485,6 +485,12 @@ class Collector:
                     "shared memory and Paged are unknown.")))
         if self.drm_card is not None:
             snap.process_status = self.counters.drm.status
+            if self.drm_card.driver == "radeon":
+                snap.process_memory_available = False
+                snap.counter_status = (
+                    "The Linux radeon driver does not provide usable GPU memory or load counters; "
+                    "per-process GPU memory and load attribution are unavailable."
+                )
             if nv is not None and nv.source == "Mali DRM":
                 snap.counter_status = (
                     "Mali uses unified system memory, not dedicated VRAM. Per-process VRAM shows only "

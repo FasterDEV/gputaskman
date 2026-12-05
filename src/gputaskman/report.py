@@ -178,6 +178,9 @@ def _server_dict(server) -> dict:
 def to_dict(s: Snapshot) -> dict:
     nv = dataclasses.asdict(s.nv) if s.nv else None
     adapter = dataclasses.asdict(s.adapter) if s.adapter else None
+    if adapter is not None and s.backend == "drm" and s.nv and s.nv.driver_model == "radeon":
+        adapter["dedicated_vram"] = None
+        adapter["shared_system"] = None
     if isinstance(s.adapter, TccAdapter):
         adapter["pci_domain"] = s.adapter.pci_domain
     procs = []

@@ -157,7 +157,8 @@ skips the consistency check, so do not use it after changing dependencies.
 Tagged releases include portable Linux builds: `gputaskman-VERSION-linux-x64.tar.gz` and
 `gputaskman-VERSION-linux-arm64.tar.gz`. They need glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
 or newer) and an NVIDIA driver (or, on native Linux, an AMD GPU on the `amdgpu` driver, an Intel GPU on `i915`,
-an ARM Mali GPU on `panfrost`/`panthor`, an Apple silicon GPU on Asahi Linux's `asahi` driver,
+an older AMD GPU on `radeon` (temperature and clock only), an ARM Mali GPU on `panfrost`/`panthor`,
+an Apple silicon GPU on Asahi Linux's `asahi` driver,
 or a Huawei Ascend 310P with `npu-smi`). NVIDIA works natively, in containers, and in WSL:
 
 ```bash
@@ -257,6 +258,12 @@ against 1218 MiB, and `gputaskman diff` put the device change at +1.20 GB, again
 matched the GGUF-based estimates; these log events are history, not current allocation measurements.
 During generation the TUI showed the server at 96% GPU% against 95% from
 `nvidia-smi pmon`.
+
+**Older AMD GPUs on the Linux `radeon` driver** are listed by name and can report the card-local
+hwmon temperature and GPU clock when the kernel exposes them. The driver does not provide usable
+device or per-process memory and GPU-load counters to gputaskman, so those counters remain unavailable
+rather than being guessed. Processes holding a DRM device may still be listed, but their GPU memory
+and load are unknown. This path is fixture-tested, not yet validated on Radeon hardware.
 
 **ARM Mali GPUs on native Linux** are detected with the upstream `panfrost` and `panthor` DRM
 drivers, including render-only devices. This does not support proprietary `/dev/mali*` drivers or
@@ -1335,6 +1342,7 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Ascend on Linux: `npu-smi` | Contributor reports ~0.5 s per command on an Atlas 300I Duo; not independently measured | Discovery is cached for 120 s. Each selected chip runs one `info` and one `proc-mem` command every 10 s and owns a watch process; multiple selected chips add their synchronous command costs |
 | Xe primary-GT frequency/throttle | B65, Linux 7.0.0-43-generic, 2026-11-15, 100 successful reads: 0.037 ms median / 0.383 ms max; whole `read_device`: 0.194 / 0.533 ms | Selected card per refresh; three frequency reads plus aggregate throttle snapshot. Idle hardware check; legacy per-flag fallback and active reasons have fixture coverage only |
 | Intel GPU hwmon temperature | ASUS B70, Linux 7.0.0-43-generic, 2026-11-19, 100 successful reads: 0.129 ms median / 0.324 ms max | Selected GPU's existing hwmon directory per refresh; label-priority lookup only, no new vendor library or privilege requirement |
+| Linux `radeon` hwmon temperature and clock | Windows synthetic warm files, 500 full reads: 0.724 ms median / 1.685 ms max; Linux hardware not timed | Reads `temp1_input` and `freq1_input` without a subprocess or additional library; the existing DRM fd scan still runs. Radeon hardware validation is pending |
 | Intel on Linux: performance counters + RAPL uncore (root only) | ~0.04 ms for the counters, ~0.11 ms for RAPL per refresh on the Vivobook (30 reads each) | Every refresh, only when an Intel card is shown and the counters opened; first refresh arms the baselines |
 | macOS: `ioreg` device stats + Metal clients | ~10 ms | Every refresh |
 | macOS: AMD PCI registry tree (`ioreg`) | Not measured on Intel Mac hardware | At adapter discovery and once per collector when AMD is present; 5 s command timeout, no per-refresh tree scan |

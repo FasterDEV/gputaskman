@@ -10,6 +10,7 @@ Panfrost/panthor expose Mali's unified system-memory buffers and optional engine
 platform devices are paired by their DRM nodes, and device-wide memory stays unknown.
 Asahi (Apple silicon AGX) is a platform device too. Its driver prints no DRM fdinfo today, so processes holding its
 nodes are listed with memory and load unknown; if a kernel adds the standard fields, they are read like Mali's.
+Legacy Radeon cards have temperature and clock sensors, but no usable memory or process counters.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ MALI_DRIVERS = ("panfrost", "panthor")
 ASAHI_DRIVERS = ("asahi",)
 # Platform (non-PCI) GPUs: no drm-pdev, paired through the exact device's DRM nodes, unified system memory.
 PLATFORM_DRIVERS = (*MALI_DRIVERS, *ASAHI_DRIVERS)
-DRIVERS = ("amdgpu", "i915", "xe", *PLATFORM_DRIVERS)
+DRIVERS = ("amdgpu", "radeon", "i915", "xe", *PLATFORM_DRIVERS)
 VENDOR_APPLE = 0x106B
 # Apple SoC compatible strings (devicetree "apple,agx-<soc>") to marketing names; unknown SoCs keep the GPU generation.
 _APPLE_SOCS = {
@@ -138,6 +139,11 @@ def parse_fdinfo(text: str) -> dict | None:
         client_id = int(fields["drm-client-id"]) if "drm-client-id" in fields else None
     except ValueError:
         client_id = None
+    if fields["drm-driver"] == "radeon":
+        return {
+            "driver": "radeon", "client_id": client_id, "pdev": fields.get("drm-pdev", ""),
+            "vram": None, "gtt": None, "shared": None, "cpu": None, "engines": None,
+        }
 
     def memory(resident: str, legacy: str) -> int | None:
         return parse_size(fields.get(resident, fields.get(legacy)))
@@ -375,7 +381,8 @@ def cards(root: str = "/sys/class/drm", pci_ids: str | None = None) -> list[DrmC
         vendor_id = VENDOR_APPLE if apple else VENDOR_ARM if mali else _hex_id(os.path.join(device, "vendor"))
         device_id = _hex_id(os.path.join(device, "device"))
         intel = vendor_id == 0x8086 and driver in ("i915", "xe")
-        vram_total = _int(os.path.join(device, "mem_info_vram_total")) or 0
+        legacy_radeon = driver == "radeon"
+        vram_total = 0 if legacy_radeon else _int(os.path.join(device, "mem_info_vram_total")) or 0
         if intel and not vram_total:
             # i915/xe expose no VRAM sysfs. The resource2 file IS the local-memory BAR, so its size is
             # the window (the file is binary -- its contents are not a number): >= 1 GiB marks a
@@ -534,7 +541,8 @@ def adapters(found: list[DrmCard]) -> list[Adapter]:
             # Intel: the local-memory BAR window (an estimate), 0 (unknown) when it is under 1 GiB: an
             # integrated GPU's carve-out size is not exposed, and totals stay unknown rather than invented.
             dedicated_vram=c.vram_total,
-            shared_system=_int(os.path.join(c.sysfs, "mem_info_gtt_total")) or 0 if not c.intel else 0,
+            shared_system=(_int(os.path.join(c.sysfs, "mem_info_gtt_total")) or 0
+                           if not c.intel and c.driver != "radeon" else 0),
             software=False,
         )
         for c in found
@@ -684,6 +692,13 @@ def read_device(card: DrmCard, index: int) -> DeviceTelemetry:
                                throttle=None)
     d = card.sysfs
     hwmon = _hwmon_dir(d)
+    if card.driver == "radeon":
+        frequency = _int(os.path.join(hwmon, "freq1_input")) if hwmon else None
+        return DeviceTelemetry(
+            index=index, name=card.name, pci_bus=card.pdev, driver_model=card.driver,
+            source="AMD sysfs", temp=_milli(os.path.join(hwmon, "temp1_input")) if hwmon else None,
+            gfx_clock=frequency // 1_000_000 if frequency is not None else None, throttle=None,
+        )
     dev = DeviceTelemetry(
         index=index,
         name=card.name,
@@ -1133,6 +1148,9 @@ class DrmCounters:
     def _adapters(self) -> dict[int, AdapterGpu]:
         out: dict[int, AdapterGpu] = {}
         for card in self.cards:
+            if card.driver == "radeon":
+                out[card.key] = AdapterGpu()
+                continue
             if card.intel:
                 # No device-wide sysfs: used memory is the client sum stamped in _stamp_intel_memory
                 # (None stays None); no device-wide system-memory counter exists at all.
