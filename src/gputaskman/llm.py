@@ -779,7 +779,17 @@ def gb(n: float) -> str:
     return f"{n / MiB:.0f} MB"
 
 
-LOG_HISTORY_LABEL = "Load-log history (runtime-reported; not current residency or allocation)"
+# A GPU with less free VRAM than this share of its total is nearly full: shared memory may then be spill.
+VRAM_PRESSURE_FREE_FRACTION = 0.10
+
+
+def under_vram_pressure(free: float | None, total: float | None) -> bool:
+    """Whether a GPU is nearly full, so its processes' shared (system RAM) GPU memory may be overflow rather
+    than pinned or host-visible buffers. Unknown free VRAM can't rule that out."""
+    return free is None or not total or free < total * VRAM_PRESSURE_FREE_FRACTION
+
+
+LOG_HISTORY_LABEL ="Load-log history (runtime-reported; not current residency or allocation)"
 
 
 def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
@@ -846,10 +856,11 @@ def _match_lmstudio(v: LlmView, server: ServerInfo | None, host: ServerInfo | No
 def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | None,
                log_path: str | None = None, host: ServerInfo | None = None, attributed: bool = True,
                server_source: str | None = None, other_gpu_vram: float = 0, other_gpus: int = 0,
-               unread_gpus: int = 0) -> LlmView:
+               unread_gpus: int = 0, vram_free: float | None = None, vram_total: float | None = None) -> LlmView:
     """The breakdown of `vram`, this process's memory on one GPU. `other_gpu_vram` is what the same process
     holds (measured) on `other_gpus` other GPUs: a model split across GPUs is compared with all of it.
-    `unread_gpus` other GPUs were not read, so what the process holds there is unknown."""
+    `unread_gpus` other GPUs were not read, so what the process holds there is unknown.
+    `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
     v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
                 server_source=(server_source or "process") if server else None)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
@@ -1000,7 +1011,15 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     if main and v.kv_per_token:
         v.notes.append(f"KV cost {v.kv_per_token / 1024:.0f} KB/token ({v.kv_type}): "
                        f"4k ctx = {gb(v.kv_per_token * 4096)}, 32k ctx = {gb(v.kv_per_token * 32768)}.")
-    if shared > 256 * MiB:
+    if shared > 256 * MiB and not under_vram_pressure(vram_free, vram_total):
+        v.notes.append(f"{gb(shared)} is in shared GPU memory (system RAM) while {gb(vram_free)} of VRAM is free on "
+                       "this GPU, so it is unlikely to be overflow: runtimes keep pinned and host-visible "
+                       "buffers there.")
+    elif shared > 256 * MiB and vram_free is not None:
+        v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe) and only {gb(vram_free)} of "
+                       "VRAM is free on this GPU: this may be fallback from full VRAM, which slows inference. "
+                       "Some of it can be pinned host buffers.")
+    elif shared > 256 * MiB:
         v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe). "
                        "May include pinned host buffers; under VRAM pressure, fallback can slow inference.")
     if total is not None and total < 64 * MiB and v.models:

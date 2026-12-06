@@ -15,7 +15,8 @@ from .adl import Adl
 from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDOR_QUALCOMM, Adapter,
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
-from .llm import SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled
+from .llm import (SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
+                  under_vram_pressure)
 from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
@@ -148,6 +149,25 @@ class Snapshot:
     @property
     def host_data(self) -> bool:
         return self.host_status.startswith("ok")
+
+    @property
+    def vram_free(self) -> int | None:
+        """Free VRAM as the device view derives it; None when unknown. Where NVML is the memory source only its
+        own free reading counts (its used can include driver-reserved memory); Intel's total is a PCI window."""
+        nv = self.nv
+        if self.vram_used is None or not self.vram_total or (
+                self.backend == "drm" and nv is not None and nv.source == "Intel sysfs"):
+            return None
+        if self.backend == "nvml" or (self.backend == "wsl" and (
+                (self.adapter is not None and self.adapter.vendor_id == VENDOR_NVIDIA)
+                or (nv is not None and nv.source == "NVML"))):
+            return nv.mem_free if nv is not None and nv.source == "NVML" else None
+        return max(int(self.vram_total - self.vram_used), 0)
+
+    @property
+    def vram_pressure(self) -> bool:
+        """Nearly full, or free VRAM unknown: shared memory of its processes may be spill."""
+        return under_vram_pressure(self.vram_free, self.vram_total)
 
     @property
     def attributed(self) -> int | None:
@@ -625,7 +645,8 @@ class Collector:
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,
                                  server_source="process" if own else "parent" if host else None,
-                                 other_gpu_vram=other_vram, other_gpus=other_gpus, unread_gpus=unread)
+                                 other_gpu_vram=other_vram, other_gpus=other_gpus, unread_gpus=unread,
+                                 vram_free=snap.vram_free, vram_total=snap.vram_total)
             locked = None if own else self.prober.locked_port(ports, key, kind=kind, origin=own_origin)
             if locked:
                 why = ("rejected the key from the launch arguments" if key else

@@ -153,7 +153,8 @@ process ("Local Usage" when available). The adapter counter is the total, not th
 
 **Shared** = GPU-accessible system RAM. This can include pinned host buffers or intentional
 allocations, not just overflow. Large usage under VRAM pressure can indicate fallback;
-the counter alone does not prove it.
+the counter alone does not prove it. An LLM's Shared turns red only when its GPU has less
+than 10% of its VRAM free, or free VRAM is unknown.
 
 **PAGED** on Windows is max(Total Committed - Local Usage - Non Local Usage, 0), an estimate of
 non-resident committed memory, not a measured eviction count or proof of pagefile activity.
@@ -814,6 +815,7 @@ class GpuTaskManager(App):
             split = engines and s.backend != "metal"  # Metal reports one GPU time, no per-engine split
             shared = Text(gb(r.gpu.shared) if has_shared_counters(s, r) and r.gpu.shared >= 1 << 20 else "", justify="right",
                          style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI") and s.shared_is_spill
+                         and s.vram_pressure
                          else "yellow")
             paged = Text(gb(r.gpu.paged_out) if wddm and r.gpu.paged_out >= 1 << 20 else "", justify="right", style="grey62")
             if ((wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available
@@ -884,7 +886,8 @@ class GpuTaskManager(App):
         else:
             hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
                                 (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
-                                 "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill else ""),
+                                 "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill and s.vram_pressure
+                                 else ""),
                                 paged_text[0], paged_text[1],
                                 "   engines ", engines if has_engine_counters(s, r) else "n/a")
         if r.detail.runtimes:

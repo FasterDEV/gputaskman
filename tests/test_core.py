@@ -1951,6 +1951,53 @@ class MultiGpuWeightTests(unittest.TestCase):
         self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unread=1).notes if "not read" in n])
 
 
+class SharedMemoryPressureTests(unittest.TestCase):
+    """Shared (system RAM) GPU memory is often pinned or host-visible buffers; only a nearly full GPU makes it
+    look like overflow."""
+
+    def shared_notes(self, shared: float = 2.54 * GiB, **device) -> list[str]:
+        v = build_view(ProcDetail(7, "llama-server.exe"), 25 * GiB, shared, None, **device)
+        return [n for n in v.notes if "shared gpu memory" in n.lower()]
+
+    def test_shared_memory_with_plenty_of_free_vram_is_a_plain_note(self):
+        (note,) = self.shared_notes(vram_free=6.8 * GiB, vram_total=32 * GiB)
+        self.assertFalse(note.startswith("!"))
+        self.assertIn("2.54 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+
+    def test_shared_memory_on_a_nearly_full_gpu_is_a_warning(self):
+        (note,) = self.shared_notes(vram_free=GiB, vram_total=32 * GiB)
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe) and only "
+                                        "1.00 GB of VRAM is free"), note)
+
+    def test_unknown_free_vram_keeps_the_warning(self):
+        (note,) = self.shared_notes()
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe). "), note)
+
+    def test_small_shared_memory_needs_no_note(self):
+        self.assertEqual(self.shared_notes(100 * MiB, vram_free=GiB, vram_total=32 * GiB), [])
+
+    def test_snapshot_pressure_follows_free_vram(self):
+        s = snapshot()  # 16 GiB card
+        for used, free, pressure in ((10 * GiB, 6 * GiB, False), (15 * GiB, GiB, True), (None, None, True)):
+            with self.subTest(used=used):
+                s.vram_used = used
+                self.assertEqual((s.vram_free, s.vram_pressure), (free, pressure))
+
+    def test_snapshot_free_vram_uses_nvml_free_where_nvml_reports_memory(self):
+        s = snapshot()
+        s.backend = "nvml"
+        self.assertIsNone(s.vram_free)  # NVML's used can include reserved memory: never derive free from it
+        s.nv = SimpleNamespace(source="NVML", mem_free=5 * GiB)
+        self.assertEqual(s.vram_free, 5 * GiB)
+
+    def test_collector_passes_free_vram_of_the_shown_gpu(self):
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            two_gpu_llama_collector().sample()
+        self.assertEqual((view.call_args.kwargs["vram_free"], view.call_args.kwargs["vram_total"]),
+                         (7 * GiB, 32 * GiB))
+
+
 class IdentityTests(unittest.TestCase):
     def test_decision_name_hints_use_model_names_not_substrings(self):
         matches = [
@@ -2802,6 +2849,22 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("llama-server (runtime-reported): requests running 0, waiting 0, "
                               "KV-cache pool 0.0%", text)
                 self.assertIn("not of GPU memory", text)
+
+    async def test_shared_memory_is_red_only_when_vram_is_nearly_full(self):
+        for used, red in ((10 * GiB, False), (15 * GiB, True)):  # 6 GiB or 1 GiB free of 16 GiB
+            with self.subTest(used=used), patch.object(GpuTaskManager, "poll"):
+                snap = snapshot()
+                snap.vram_used = used
+                app = GpuTaskManager()
+                app.selected_key = "10"
+                async with app.run_test(size=(180, 50)) as pilot:
+                    app.apply(snap)
+                    await pilot.pause()
+                    cell = app.query_one("#procs").get_cell("10", "Shared")
+                    header = app.query_one("#inspector", Static).content.renderables[0]
+                    self.assertEqual(cell.plain, "1.00 GB")
+                    self.assertEqual(cell.style == "bold red", red)
+                    self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
 
     async def test_inspector_displays_buffer_values_only_in_log_history(self):
         snap = snapshot()
