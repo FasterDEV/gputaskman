@@ -1491,7 +1491,12 @@ measurement of the CUDA context.
 Without logs, estimates assume llama.cpp-style placement. Architecture, partial offload,
 KV quantization, sliding-window attention, and multiple models in one process can all change
 the result. Separate runner processes get separate rows; per-model KV accounting within
-one process is not yet supported.
+one process is not yet supported. In a hybrid model such as Qwen3-Next, Qwen3.5 or MiniMax-01,
+the layers that the header marks recurrent (`attention.recurrent_layers`, or all but every
+`full_attention_interval`-th layer) keep a fixed-size state per sequence, not a per-token KV
+cache. llama.cpp leaves them out of its KV cache, and so does the estimate. A header with
+neither key is not given its architecture's default, and the indexer cache that some
+sparse-attention layers add is not counted.
 
 ### Spot checks against llama.cpp
 

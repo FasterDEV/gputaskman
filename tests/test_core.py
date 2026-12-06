@@ -1653,6 +1653,35 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.gpu_weight_bytes(0), 0)
         self.assertEqual(model.kv_bytes_per_token(), 64)
 
+    def test_kv_estimate_leaves_out_the_recurrent_layers_of_a_hybrid_model(self):
+        # llama.cpp keeps a per-token KV cache in attention layers only; a recurrent (linear-attention or
+        # state-space) layer keeps a fixed-size state per sequence instead.
+        def kv(**meta):
+            return gguf("hybrid", block_count=4, **{"attention.head_count": 4, "attention.head_count_kv": 2,
+                                                    "embedding_length": 16}, **meta).kv_bytes_per_token()
+        self.assertEqual(kv(), 128)  # 32 bytes a layer at f16
+        self.assertEqual(kv(**{"attention.recurrent_layers": [True, True, True, False]}), 32)
+        self.assertEqual(kv(**{"attention.recurrent_layers": [1, 0, 1, 0]}), 64)  # uint32 and int32 arrays load too
+        self.assertEqual(kv(full_attention_interval=2), 64)  # the 2nd and 4th layers attend
+        self.assertEqual(kv(full_attention_interval=4, **{"attention.recurrent_layers": [False] * 4}), 128)
+        for unusable in ({"full_attention_interval": 0}, {"full_attention_interval": True},
+                         {"attention.recurrent_layers": [True, False]},  # llama.cpp refuses a wrong length
+                         {"attention.recurrent_layers": [0.5] * 4}):
+            with self.subTest(meta=unusable):
+                self.assertEqual(kv(**unusable), 128)  # every layer counts, as without the keys
+
+    def test_hybrid_model_kv_estimate_counts_its_attention_layers_only(self):
+        model = gguf("qwen4exp", block_count=4, context_length=4096, full_attention_interval=4,
+                     **{"attention.head_count": 4, "attention.head_count_kv": 2, "embedding_length": 16})
+        d = ProcDetail(7, "llama-server.exe", cmdline=["llama-server.exe", "-c", "1024"],
+                       models=[MappedModel("m.gguf", 1000, None, True, ["mapped"])])
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            v = build_view(d, GiB, 0, None)
+        self.assertEqual(v.kv_per_token, 32)
+        self.assertEqual(next(s.bytes for s in v.segments if s.kind == "kv"), 32 * 1024)
+        self.assertIn("Hybrid model: the KV estimate counts the 1 attention layer only; the other 3 are recurrent "
+                      "and keep a fixed-size state per sequence, not a per-token KV cache.", v.notes)
+
     def test_external_per_layer_embedding_table_is_listed_as_a_side_file(self):
         main = gguf("qwen4exp", block_count=2, context_length=4096, **{"general.name": "Qwen4"})
         ple = GgufInfo(path="ple.gguf", file_size=8192, version=3, tensor_bytes=8192, ple_bytes=8192)

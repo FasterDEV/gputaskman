@@ -1011,6 +1011,12 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     if main and v.kv_per_token:
         v.notes.append(f"KV cost {v.kv_per_token / 1024:.0f} KB/token ({v.kv_type}): "
                        f"4k ctx = {gb(v.kv_per_token * 4096)}, 32k ctx = {gb(v.kv_per_token * 32768)}.")
+        recurrent = main.recurrent_layers
+        if recurrent and any(recurrent):
+            attn = recurrent.count(False)
+            v.notes.append(f"Hybrid model: the KV estimate counts the {attn} attention layer{'s' if attn != 1 else ''}"
+                           f" only; the other {sum(recurrent)} are recurrent and keep a fixed-size state per "
+                           "sequence, not a per-token KV cache.")
     if shared > 256 * MiB and not under_vram_pressure(vram_free, vram_total):
         v.notes.append(f"{gb(shared)} is in shared GPU memory (system RAM) while {gb(vram_free)} of VRAM is free on "
                        "this GPU, so it is unlikely to be overflow: runtimes keep pinned and host-visible "

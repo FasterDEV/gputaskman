@@ -112,6 +112,21 @@ class GgufInfo:
         return self.meta("attention.sliding_window")
 
     @property
+    def recurrent_layers(self) -> list[bool] | None:
+        """Which layers of a hybrid model are recurrent (linear attention or state space), as llama.cpp reads it:
+        attention.recurrent_layers, one flag a layer, else all but every full_attention_interval-th layer.
+        None when the header has neither; a runtime default for its architecture is not guessed."""
+        n = self.n_layers
+        flags = self.meta("attention.recurrent_layers")
+        if (isinstance(flags, list) and len(flags) == n > 0
+                and all(isinstance(f, int) for f in flags)):  # bool, uint32 or int32, as llama.cpp loads it
+            return [bool(f) for f in flags]
+        every = self.meta("full_attention_interval")
+        if isinstance(every, int) and not isinstance(every, bool) and every > 0 and n > 0:
+            return [(i + 1) % every != 0 for i in range(n)]
+        return None
+
+    @property
     def split_count(self) -> int:
         """Number of files a gguf-split model is in (split.count), 0 when the file is not split."""
         count = self.metadata.get("split.count")
@@ -150,7 +165,8 @@ class GgufInfo:
         return total
 
     def kv_bytes_per_token(self, type_bytes: float = 2.0) -> int | None:
-        """Per-token KV cache cost (K+V, all layers) at the given element size (f16 = 2)."""
+        """Per-token KV cache cost (K+V of each layer that keeps one) at the given element size (f16 = 2).
+        A recurrent layer keeps a fixed-size state per sequence instead, so it adds nothing here."""
         L = self.n_layers
         n_head = self.meta("attention.head_count")
         n_kv = self.meta("attention.head_count_kv", n_head)
@@ -165,7 +181,8 @@ class GgufInfo:
         if not k_len or not v_len:
             return None
         per_layer = n_kv if isinstance(n_kv, list) else [n_kv] * L
-        elems = sum(int(h) * (k_len + v_len) for h in per_layer[:L])
+        recurrent = self.recurrent_layers or [False] * L
+        elems = sum(int(h) * (k_len + v_len) for h, r in zip(per_layer[:L], recurrent) if not r)
         return int(elems * type_bytes)
 
 
