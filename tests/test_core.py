@@ -1858,10 +1858,12 @@ def two_gpu_llama_collector() -> Collector:
 class MultiGpuWeightTests(unittest.TestCase):
     """llama.cpp --tensor-split puts layers on several GPUs; one process then holds VRAM on each of them."""
 
-    def view(self, vram: int, other: int, others: int, unread: int = 0) -> LlmView:
-        model = gguf("qwen3", block_count=2, context_length=4096)
+    def view(self, vram: int, other: int, others: int, cmdline: list[str] | None = None, unread: int = 0,
+             **meta) -> LlmView:
+        model = gguf("qwen3", block_count=2, context_length=4096, **meta)
         model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}  # 30 GiB of weights, more than one GPU holds
-        d = ProcDetail(7, "llama-server.exe", models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+        d = ProcDetail(7, "llama-server.exe", cmdline=cmdline or [],
+                       models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
         with patch("gputaskman.llm.read_gguf", return_value=model):
             return build_view(d, vram, 0, None, other_gpu_vram=other, other_gpus=others, unread_gpus=unread)
 
@@ -1869,12 +1871,29 @@ class MultiGpuWeightTests(unittest.TestCase):
         v = self.view(25 * GiB, 26 * GiB, 1)
         self.assertFalse([n for n in v.notes if "Weights need" in n])
         self.assertIn("also holds 26.00 GB of VRAM on 1 other GPU", " ".join(v.notes))
-        self.assertEqual(v.segments[0].bytes, 25 * GiB)  # this GPU's bar holds only this GPU's bytes
+
+    def test_this_gpu_shows_an_estimated_share_of_the_split_weights(self):
+        v = self.view(25 * GiB, 26 * GiB, 1)
+        weights, rest = v.segments
+        self.assertEqual(weights.label, "weights, this GPU's share (est.)")
+        self.assertEqual(weights.bytes, 30 * GiB * 25 // 51)  # in proportion to its 25 of 51 GiB
+        self.assertEqual((rest.kind, rest.bytes), ("unknown", 25 * GiB - weights.bytes))
+        self.assertIn("this GPU's share in proportion to the process's VRAM on each GPU", " ".join(v.notes))
+
+    def test_kv_cache_is_shared_out_like_the_weights(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, ["llama-server.exe", "-c", "262144"],
+                      **{"attention.head_count": 8, "attention.head_count_kv": 8,
+                         "attention.key_length": 128, "attention.value_length": 128})  # 8 KiB a token: 2 GiB
+        weights, kv, rest = v.segments
+        self.assertEqual(kv.label, "KV cache (262,144 ctx, f16) est., this GPU's share")
+        self.assertEqual(kv.bytes, 2 * GiB * 25 // 51)
+        self.assertEqual((rest.kind, rest.bytes), ("runtime", 25 * GiB - weights.bytes - kv.bytes))
 
     def test_weights_beyond_every_gpu_are_still_flagged(self):
         v = self.view(10 * GiB, 10 * GiB, 1)
         self.assertIn("Weights need ~30.00 GB but the process holds 20.00 GB of VRAM on 2 GPUs",
                       " ".join(v.notes))
+        self.assertEqual(v.segments[0].bytes, 10 * GiB)  # a share never exceeds what this GPU holds
 
     def test_one_gpu_keeps_the_old_check(self):
         v = self.view(10 * GiB, 0, 0)
@@ -1919,6 +1938,11 @@ class MultiGpuWeightTests(unittest.TestCase):
         c._note_drm_cards([amd], read=False)
         per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}}
         self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1))
+
+    def test_unread_gpus_are_named_when_this_gpu_gets_a_share(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, unread=1)
+        self.assertIn("is not read while this GPU is shown, so it is unknown, not zero, and the weights check and "
+                      "this GPU's share leave it out.", " ".join(v.notes))
 
     def test_unread_gpus_are_named_when_weights_do_not_fit(self):
         v = self.view(10 * GiB, 0, 0, unread=1)

@@ -946,25 +946,30 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     weights = sum(g.gpu_weight_bytes(ngl) for g in v.models if g.kind != "LoRA adapter")
     weights += sum(g.tensor_bytes for g in v.models if g.kind == "LoRA adapter")
     held = total + int(other_gpu_vram) if total is not None and other_gpus else total
-    if total is not None and other_gpus and other_gpu_vram > 0:
+    spread = total is not None and other_gpus > 0 and other_gpu_vram > 0
+    if spread:
         v.notes.append(f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other "
                        f"GPU{'s' if other_gpus > 1 else ''}; model weights are compared with its VRAM on all of "
-                       "them. How weights and KV cache divide between the GPUs is not measured.")
+                       "them. How weights and KV cache divide between the GPUs is not measured: the segments "
+                       "estimate this GPU's share in proportion to the process's VRAM on each GPU.")
     short = held is not None and weights > held * 1.03 and held > 0
     if short:
         where = f" on {other_gpus + 1} GPUs" if held != total else ""
         v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(held)} of VRAM{where}: "
                        "partial offload, paging, or placement on another GPU may explain the gap.")
-    if unread_gpus and (short or held != total):
+    if unread_gpus and (short or spread):
+        left_out = "the weights check and this GPU's share leave" if spread else "the weights check leaves"
         v.notes.append(f"This process's VRAM on {unread_gpus} other GPU{'s' if unread_gpus > 1 else ''} is not "
-                       "read while this GPU is shown, so it is unknown, not zero, and the weights check leaves it "
-                       "out.")
+                       f"read while this GPU is shown, so it is unknown, not zero, and {left_out} it out.")
+    kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
+    share = ", this GPU's share" if spread else ""
+    if spread:  # layers, and the KV cache of each layer, are divided between the GPUs
+        weights, kv = weights * total // held, kv * total // held
     if total is not None and weights > total:
         weights = total  # the segments describe this GPU's VRAM only
     if weights:
         label = "weights" if len(v.models) == 1 else f"weights ({len(v.models)} files)"
-        v.segments.append(Segment(label, weights, "weights"))
-    kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
+        v.segments.append(Segment(label + (f"{share} (est.)" if spread else ""), weights, "weights"))
     rest = total - weights if total is not None else None
     if rest is None:
         if kv:
@@ -974,7 +979,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                        "segments are estimates from the model file and launch flags.")
     elif kv and kv <= rest:
         swa = main.sliding_window if main else None
-        v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}", kv, "kv"))
+        v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}{share}",
+                                  kv, "kv"))
         if swa:
             v.notes.append(f"Sliding-window attention ({swa} tokens): most layers keep a short KV window, "
                            "so the real KV cache is smaller than this estimate.")
