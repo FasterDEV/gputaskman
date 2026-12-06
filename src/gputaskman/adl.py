@@ -14,11 +14,12 @@ import os
 from .dxgi import Adapter, VENDOR_AMD
 from .telemetry import DeviceTelemetry
 
-# ADL return code and Overdrive capability constants (adl_defines.h; OSHI's
-# Adl.java carries the same values: ADL_OK = 0, ADL_OVERDRIVE_VERSION_N = 8,
-# ADL_OVERDRIVE_VERSION_6 = 6).
+# ADL return code and Overdrive capability constants (adl_defines.h).
+# ADL_OVERDRIVE_VERSION_N is 7: AMD's own OverdriveN sample gates the
+# OverdriveN APIs on iVersion == 7 (GPUOpen display-library, Sample/OverdriveN).
+# (OSHI's Adl.java lists 8 for this constant; the AMD sample is authoritative.)
 _ADL_OK = 0
-_ADL_OVERDRIVE_VERSION_N = 8
+_ADL_OVERDRIVE_VERSION_N = 7
 _ADL_OVERDRIVE_VERSION_6 = 6
 _ADL_OVERDRIVE_TEMPERATURE_EDGE = 1
 _ADL_FAN_SPEED_MODE_PERCENT = 1
@@ -95,7 +96,9 @@ class Adl:
             self.dll.ADL2_Main_Control_Destroy.argtypes = [ctypes.c_void_p]
             self.dll.ADL2_Adapter_NumberOfAdapters_Get.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
             self.dll.ADL2_Adapter_AdapterInfo_Get.argtypes = [ctypes.c_void_p, ctypes.POINTER(_AdapterInfo), ctypes.c_int]
-            self.dll.ADL2_New_QueryPMLogData_Get.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_Metrics)]
+            # ADL2_New_QueryPMLogData_Get is resolved lazily in sample(): a
+            # driver without that export must not fail initialization, or the
+            # OverdriveN fallback could never run.
             if self.dll.ADL2_Main_Control_Create(self._malloc, 1, ctypes.byref(self.context)) != 0:
                 return
             count = ctypes.c_int()
@@ -139,8 +142,13 @@ class Adl:
             return None
         metrics = _Metrics()
         metrics.size = ctypes.sizeof(metrics)
+        pmlog = self._optional("ADL2_New_QueryPMLogData_Get",
+                               [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_Metrics)])
+        if pmlog is None:
+            # No PMLog export at all (older driver): go straight to OverdriveN.
+            return self._sample_overdrive_n()
         try:
-            status = self.dll.ADL2_New_QueryPMLogData_Get(self.context, self.index, ctypes.byref(metrics))
+            status = pmlog(self.context, self.index, ctypes.byref(metrics))
         except (OSError, AttributeError):
             return self._sample_overdrive_n()
         if status != 0 or not any(item.supported for item in metrics.sensors):
@@ -161,7 +169,7 @@ class Adl:
     def _sample_overdrive_n(self) -> DeviceTelemetry | None:
         """Device telemetry via the OverdriveN APIs, for cards without PMLog.
 
-        Gated on ADL2_Overdrive_Caps: OverdriveN needs version 8 or newer
+        Gated on ADL2_Overdrive_Caps: OverdriveN needs version 7 or newer
         (Radeon RX 400 series and newer, including Polaris). Each reading is
         independent, so a card that implements only some of them still reports
         the rest; power needs the Overdrive 6 API (version 6 or newer) and is
