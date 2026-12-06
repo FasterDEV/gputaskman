@@ -33,14 +33,15 @@ class _FakeCrt:
 
 class _FakeDll:
     """atiadlxx.dll stand-in. pmlog: 'ok' | 'empty' | 'fail'. odn_version:
-    Overdrive version reported by ADL2_Overdrive_Caps (8 = N, 6 = 6, 5 = 5).
+    Overdrive version reported by ADL2_Overdrive_Caps (7 = N, 6 = 6, 5 = 5).
+    pmlog_export=False omits the ADL2_New_QueryPMLogData_Get export entirely.
 
     The entry points are plain function attributes (not bound methods) so the
     production code can set .argtypes on them, as it does on real ctypes
     function pointers.
     """
 
-    def __init__(self, *, pmlog="empty", odn_version=8, odn_supported=1,
+    def __init__(self, *, pmlog="empty", pmlog_export=True, odn_version=7, odn_supported=1,
                  fan_mode=1, temp_milli=65000, core_clock=125500,
                  mem_clock=175000, activity=42, bus_lanes=16, power=25600,
                  odn_fail=(), pmlog_sensors=None):
@@ -126,7 +127,8 @@ class _FakeDll:
         self.ADL2_Main_Control_Destroy = lambda context: 0
         self.ADL2_Adapter_NumberOfAdapters_Get = adapter_count
         self.ADL2_Adapter_AdapterInfo_Get = adapter_info
-        self.ADL2_New_QueryPMLogData_Get = query_pmlog
+        if pmlog_export:
+            self.ADL2_New_QueryPMLogData_Get = query_pmlog
         self.ADL2_Overdrive_Caps = overdrive_caps
         self.ADL2_OverdriveN_Temperature_Get = temperature_get
         self.ADL2_OverdriveN_PerformanceStatus_Get = performance_status_get
@@ -186,6 +188,27 @@ class AdlOverdriveNTests(unittest.TestCase):
         self.assertEqual(d.pcie_width, 16)
         self.assertNotIn("caps", self.dll.calls)
         self.assertNotIn("temp", self.dll.calls)
+
+    def test_overdrive_version_7_is_accepted(self):
+        # AMD's OverdriveN sample gates on iVersion == 7; the first version
+        # of this fix wrongly required 8 (from OSHI) and returned nothing.
+        adl = self._make_adl(_FakeDll(pmlog="empty", odn_version=7))
+        d = adl.sample()
+        self.assertIsNotNone(d)
+        self.assertEqual(d.source, "AMD ADL (OverdriveN)")
+        self.assertEqual(d.temp, 65)
+        self.assertEqual(d.gfx_clock, 1255)
+
+    def test_missing_pmlog_export_falls_back_to_overdrive_n(self):
+        # A driver without ADL2_New_QueryPMLogData_Get must not fail init:
+        # initialization keeps the adapter index so sample() can fall back.
+        adl = self._make_adl(_FakeDll(pmlog="empty", pmlog_export=False))
+        self.assertEqual(adl.index, 0)
+        d = adl.sample()
+        self.assertIsNotNone(d)
+        self.assertEqual(d.source, "AMD ADL (OverdriveN)")
+        self.assertEqual(d.temp, 65)
+        self.assertNotIn("pmlog", self.dll.calls)
 
     def test_overdrive_unsupported_returns_none(self):
         # Overdrive 5-only card (pre-Polaris): no OverdriveN, nothing to show.
