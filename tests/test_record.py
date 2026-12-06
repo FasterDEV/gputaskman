@@ -390,7 +390,7 @@ class CliTests(FileTestCase):
         calls = self.calls
 
         @contextlib.contextmanager
-        def source(gpu, *, host, system):
+        def source(gpu, *, host, system, vllm_endpoints=None):
             calls.append((gpu, host, system))
             if fail is not None:
                 raise fail

@@ -248,7 +248,7 @@ def to_dict(s: Snapshot) -> dict:
                 "notes": p.llm.notes,
             }
         procs.append(item)
-    return {
+    data = {
         "taken": s.taken, "gpu": s.adapter.name if s.adapter else None, "driver": s.driver, "cuda": s.cuda,
         "adapter": adapter,
         "vram_total": s.vram_total or None, "vram_used": s.vram_used, "shared_used": s.shared_used,
@@ -259,6 +259,14 @@ def to_dict(s: Snapshot) -> dict:
         "counter_status": s.counter_status or None, "counter_adapter_matched": s.counter_adapter_matched,
         "wsl_split": s.wsl_split or None, "device": nv, "processes": procs,
     }
+    if s.vllm_endpoints:
+        data["vllm_endpoints"] = [
+            {"host_pid": reading.host_pid, "endpoint": reading.endpoint, "association": "user-supplied",
+             "unavailable_reason": reading.unavailable_reason,
+             "server": _server_dict(reading.server) if reading.server is not None else None}
+            for reading in s.vllm_endpoints
+        ]
+    return data
 
 
 def platform_device_line(nv) -> str:
@@ -411,6 +419,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             out.extend(f"     {log_buffer_text(record, p.detail.create_time)}" for record in p.llm.log)
         for n in p.llm.notes:
             out.append(f"   - {n}")
+    out.extend(reading.text() for reading in s.vllm_endpoints)
     return "\n".join(out)
 
 

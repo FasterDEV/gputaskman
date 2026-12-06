@@ -551,6 +551,26 @@ def foundry_models(response) -> list[dict] | None:
     return [_model_entry(m) for m in response]
 
 
+def read_vllm_metrics(server: ServerInfo, prev: ServerInfo | None) -> str | None:
+    """Read keyless metrics after model discovery and return the reason if metrics are unavailable."""
+    metrics = _get(server.url + "/metrics")
+    if metrics is UNAUTHORIZED:
+        return "/metrics returned HTTP 401"
+    if not isinstance(metrics, str):
+        return "/metrics is unreachable or unreadable"
+    ids = [m["name"] for m in server.models]
+    gauges = vllm_metrics(metrics, ids)
+    for name, value in gauges.items():
+        setattr(server, name, value)
+    server.token_sample = vllm_token_counters(metrics, ids, time.monotonic())
+    if server.token_sample is not None:
+        before = prev.token_sample if prev is not None and prev.kind == "vllm" else None
+        server.prompt_tok_s, server.gen_tok_s = vllm_token_rates(before, server.token_sample)
+    if all(value is None for value in gauges.values()) and server.token_sample is None:
+        return "/metrics has no usable samples for a single advertised model and engine"
+    return None
+
+
 METRICS_IDLE_SAFE_BUILD = 10519  # first llama.cpp build where GET /metrics doesn't reset the sleep timer
 
 
@@ -586,16 +606,7 @@ def probe_server(port: int, prev: ServerInfo | None = None, key: str | None = No
             return None
         s = ServerInfo("vllm", base, models=models)
         # Only after /v1/models succeeds. Never sends a key; a 401 or any failure leaves the gauges unknown.
-        metrics = _get(base + "/metrics")
-        if isinstance(metrics, str):
-            ids = [m["name"] for m in models]
-            for key, value in vllm_metrics(metrics, ids).items():
-                setattr(s, key, value)
-            # Rates need two fresh readings for the same probe identity; prev is that identity's last success.
-            s.token_sample = vllm_token_counters(metrics, ids, time.monotonic())
-            if s.token_sample is not None:
-                before = prev.token_sample if prev is not None and prev.kind == "vllm" else None
-                s.prompt_tok_s, s.gen_tok_s = vllm_token_rates(before, s.token_sample)
+        read_vllm_metrics(s, prev)
         return s
     props = _get(base + "/props", key=key)
     if props is UNAUTHORIZED:

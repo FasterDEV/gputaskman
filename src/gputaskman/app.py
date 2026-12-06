@@ -24,6 +24,7 @@ from .host import HostSample, HostSampler
 from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
 from .recovery import LiveCollectors
+from .vllm_endpoints import EndpointSampler
 from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
                      inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
                      wddm_fallback_note, wsl_note)
@@ -267,9 +268,10 @@ class GpuTaskManager(App):
     CHARTS = tuple(CHART_COLORS)
 
     def __init__(self, gpu_index: int | None = None, interval: float = 1.0, host: bool = True,
-                 system: bool = True) -> None:
+                 system: bool = True, vllm_endpoints: EndpointSampler | None = None) -> None:
         super().__init__()
         self.system = system
+        self.vllm_endpoints = vllm_endpoints
         self.sorts = self.SORTS + self.SYSTEM_SORTS if system else self.SORTS
         self.host_sample: HostSample | None = None
         self.host_error: str | None = None
@@ -352,6 +354,10 @@ class GpuTaskManager(App):
                 while not worker.is_cancelled:
                     if not self.paused:
                         snapshots = live.sample()
+                        if self.vllm_endpoints:
+                            readings = self.vllm_endpoints.sample()
+                            for snapshot in snapshots:
+                                snapshot.vllm_endpoints = readings
                         host = self._sample_host()
                         if not worker.is_cancelled:
                             self.call_from_thread(self.apply_all, snapshots, host)
@@ -374,6 +380,10 @@ class GpuTaskManager(App):
             while not worker.is_cancelled:
                 if not self.paused:
                     snapshots = [collector.sample() for collector in collectors]
+                    if self.vllm_endpoints:
+                        readings = self.vllm_endpoints.sample()
+                        for snapshot in snapshots:
+                            snapshot.vllm_endpoints = readings
                     host = self._sample_host()
                     if not worker.is_cancelled:
                         self.call_from_thread(self.apply_all, snapshots, host)
@@ -681,6 +691,7 @@ class GpuTaskManager(App):
             if nv.throttle:
                 st.append("  throttle: " + ",".join(nv.throttle), style="yellow")
             lines.append(st)
+        lines.extend(Text(reading.text()) for reading in s.vllm_endpoints)
         return Group(*lines)
 
     def chart_series(self, index: int, nv: NvDevice | None) -> tuple[deque, float, str, str]:
