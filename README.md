@@ -757,6 +757,11 @@ uv run --locked gputaskman --help
 | `q` | Quit |
 
 A wide terminal (roughly 140 columns or more) makes the full table easier to read.
+Grey rows at the bottom of the list account for VRAM that has no row of its own: the small processes the top
+view hides (their measured bytes added together; press `a` to list them) and **unattributed (no owner)**, the
+VRAM used reading minus all measured process memory, which the counters charge to no process. A process that
+loads an ML runtime shows as `AI`, or `AI+video` while it is also decoding or encoding video (a call app with
+background blur, for example).
 The TUI starts in **Full diagnostics** mode. Press `m` (or click **Slim/Full** in the
 footer) for **Slim monitoring**: each GPU header hides driver/CUDA versions, PCI bus
 address, driver model, PCIe generation/width, compute capability, power/clock limits,
@@ -1313,6 +1318,8 @@ has no record of which file is loaded, so the app's installed models are listed 
 For Handy, gputaskman reads the configured `selected_model` and only model-load, streaming-start,
 preview, and unload events from its local log. Settings prove selection; a fresh log event proves
 Handy reported that event after the current process started. Neither proves continuous GPU residency.
+The process table shows the model name tagged `(log)` or `(selected)`; the inspector shows the event
+and its time.
 Log parsing is bounded to the last 512 KiB, cached until the file changes, and ignores transcription
 content. Handy's selected Hugging Face model can live outside its Roaming `models` folder. Handy
 logs in UTC; JSON keeps that UTC timestamp and the TUI/text output show local time.

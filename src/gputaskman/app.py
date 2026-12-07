@@ -70,7 +70,7 @@ def vram_tail(s: Snapshot) -> tuple[float | None, float | None]:
 KIND_STYLE = {
     "LLM": "bold magenta", "decision": "bold orchid", "decision?": "orchid",
     "embedding": "plum2", "speech": "light_sky_blue1", "diffusion": "orchid",
-    "AI": "medium_purple1", "compute": "orange3", "3D/game": "green3",
+    "AI": "medium_purple1", "AI+video": "medium_purple1", "compute": "orange3", "3D/game": "green3",
     "video": "yellow", "browser": "dodger_blue2", "app": "cyan", "compositor": "grey50",
     "kernel": "grey50", "system": "grey50", "wsl-vm": "bold spring_green2", "external": "grey50",
 }
@@ -96,6 +96,8 @@ EXPLAIN = {
     "diffusion": "Model components are identified from launch arguments; GPU allocations cannot be split by component.",
     "AI": "ML runtime allocations (tensors, workspaces). PyTorch: torch.cuda.memory_summary(); "
           "ONNX Runtime/DirectML pools are opaque from outside.",
+    "AI+video": "Loads an ML runtime and is decoding or encoding video right now (for example a call app's "
+                "background blur). Memory holds both ML allocations and video frames; they cannot be split from outside.",
     "app": "UI surfaces: swap chains, window back-buffers, cached bitmaps/glyphs.",
 }
 
@@ -838,6 +840,21 @@ class GpuTaskManager(App):
             rows = rest[:vm + 1] + linux + rest[vm + 1:]
         return rows
 
+    def summary_rows(self, s: Snapshot) -> list[tuple[str, int, str]]:
+        """Rows that explain VRAM missing from the list: (name, measured bytes, note). Never a guessed owner."""
+        out = []
+        if not self.show_all:
+            shown = {r.key for r in self.visible_rows(s)}
+            hidden = [r for r in s.procs if r.key not in shown]
+            if hidden:
+                out.append((f"{len(hidden)} small process{'es' if len(hidden) != 1 else ''} (hidden)",
+                            sum(r.gpu.dedicated for r in hidden if r.gpu.attributed), "press a to show all processes"))
+        attributed = s.attributed
+        if s.vram_used is not None and attributed is not None and s.vram_used - attributed > 32 << 20:
+            out.append(("unattributed (no owner)", s.vram_used - attributed,
+                        "VRAM used minus measured process memory; the counters name no process for it"))
+        return out
+
     def render_table(self, s: Snapshot) -> None:
         t = self.query_one("#procs", DataTable)
         rows = [r for snap in self.snapshots for r in self.visible_rows(snap)] if len(self.snapshots) > 1 else self.visible_rows(s)
@@ -861,7 +878,7 @@ class GpuTaskManager(App):
             engines = has_engine_counters(s, r)
             split = engines and s.backend != "metal"  # Metal reports one GPU time, no per-engine split
             shared = Text(gb(r.gpu.shared) if has_shared_counters(s, r) and r.gpu.shared >= 1 << 20 else "", justify="right",
-                         style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI") and s.shared_is_spill
+                         style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI", "AI+video") and s.shared_is_spill
                          else "yellow")
             paged = Text(gb(r.gpu.paged_out) if wddm and r.gpu.paged_out >= 1 << 20 else "", justify="right", style="grey62")
             if ((wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available
@@ -893,6 +910,17 @@ class GpuTaskManager(App):
                   if len(self.snapshots) > 1 else []),
                 key=r.key,
             )
+        multi = len(self.snapshots) > 1
+        for index, snap in enumerate(self.snapshots if multi else [s]):
+            for n, (name, size, note) in enumerate(self.summary_rows(snap)):
+                t.add_row(
+                    Text(""), Text(name, style="grey62"), Text(""), Text(""),
+                    Text(gb(size), justify="right", style="grey62"), *[Text("")] * 6,
+                    *([Text("")] * 2 if self.system else []),
+                    Text(note, style="grey50", overflow="ellipsis", no_wrap=True),
+                    *([Text(str(index))] if multi else []),
+                    key=f"~summary-{index}-{n}",  # no ":" so selected_pid never reads a PID from it
+                )
         if keep is not None:
             try:
                 t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)

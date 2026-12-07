@@ -34,7 +34,7 @@ from gputaskman.dxgi import Adapter
 from gputaskman.gguf import GgufInfo, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
-from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, is_gpu_device,
+from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, gb, is_gpu_device,
                             llama_server_models, lmstudio_models, ollama_models, parse_flags, parse_load_log,
                             probe_server, redact_cmdline)
 from gputaskman.nvml import NvDevice, Nvml
@@ -423,6 +423,12 @@ class DeviceSelectionTests(unittest.TestCase):
         s.adapter = Adapter(2, "AMD GPU", 0x1002, 24 * GiB, 0, False)
         self.assertNotIn("CUDA", to_text(s).splitlines()[0])
         self.assertEqual(to_dict(s)["adapter"]["vendor_id"], 0x1002)
+
+    def test_ai_process_doing_video_keeps_both_kinds(self):
+        teams = ProcDetail(1, "ms-teams.exe", runtimes=["ONNX RT"])
+        self.assertEqual(classify(teams, {"decode": 0.5}), "AI")
+        self.assertEqual(classify(teams, {"decode": 3}), "AI+video")
+        self.assertEqual(classify(ProcDetail(2, "player.exe"), {"decode": 3}), "video")
 
     def test_hip_runtime_is_compute_evidence(self):
         self.assertEqual(classify(ProcDetail(1, "worker.exe", runtimes=["HIP"]), {}), "compute")
@@ -1313,7 +1319,7 @@ class HandyTests(unittest.TestCase):
             handy=HandyEvidence("handy-computer/nemotron/model.gguf", "model.gguf", "loaded",
                                 "2026-11-02T23:01:00+00:00"),
         )
-        self.assertIn("Handy last log (loaded): model.gguf", s.procs[0].inside)
+        self.assertIn("model.gguf (log)", s.procs[0].inside)
         self.assertIn("not current GPU residency", to_text(s))
         self.assertEqual(to_dict(s)["processes"][0]["handy"]["last_event"], "loaded")
 
@@ -1324,13 +1330,13 @@ class HandyTests(unittest.TestCase):
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(last_model=path, last_event="loaded"),
                 )
-                self.assertEqual(last_log.inside, "Handy last log (loaded): whisper.bin")
+                self.assertEqual(last_log.inside, "whisper.bin (log)")
 
                 selected = ProcRow(
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(selected_model=path),
                 )
-                self.assertEqual(selected.inside, "Handy selected (not load proof): whisper.bin")
+                self.assertEqual(selected.inside, "whisper.bin (selected)")
 
 
 class PathArgumentTests(unittest.TestCase):
@@ -3064,7 +3070,9 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 app.apply_all([first, second])
                 await pilot.pause()
                 table = app.query_one("#procs")
-                self.assertEqual(table.row_count, 4)
+                self.assertEqual(table.row_count, 5)  # GPU 1 adds an unattributed row: 10 GB used, 5 GB measured
+                self.assertEqual(table.get_cell("~summary-1-0", "GPU").plain, "1")
+                self.assertEqual(table.get_cell("~summary-1-0", "VRAM").plain, "5.00 GB")
                 self.assertEqual(table.get_cell("0:10", "GPU").plain, "0")
                 self.assertEqual(table.get_cell("1:10", "GPU").plain, "1")
                 self.assertEqual(table.get_cell("1:10", "VRAM").plain, "3.00 GB")
@@ -3260,6 +3268,30 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("path-arg (unproven): custom.gguf", text)
                 self.assertIn("path-arg (not proven loaded)", text)
                 self.assertNotIn("on GPU (est)", text)
+
+    async def test_summary_rows_explain_hidden_and_unowned_vram(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(220, 50)) as pilot:
+                s = snapshot()
+                s.vram_used = 11 * GiB
+                s.procs.append(ProcRow(30, "tiny.exe", "graphics", ProcGpu(dedicated=8 * MiB), ProcDetail(30, "tiny.exe")))
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertEqual(table.row_count, 4)
+                hidden, unowned = table.get_row("~summary-0-0"), table.get_row("~summary-0-1")
+                self.assertEqual(hidden[1].plain, "1 small process (hidden)")
+                self.assertEqual(hidden[4].plain, gb(8 * MiB))
+                self.assertEqual(unowned[1].plain, "unattributed (no owner)")
+                self.assertEqual(unowned[4].plain, gb(GiB - 8 * MiB))
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(table.row_count, 4)  # tiny.exe is listed; only the unowned row remains
+                self.assertEqual(table.get_row("~summary-0-0")[1].plain, "unattributed (no owner)")
+                await pilot.press("down", "down", "down")
+                await pilot.pause()
+                self.assertIsNone(app.selected_pid)
 
     async def test_navigation_sort_pause_and_help(self):
         with patch.object(GpuTaskManager, "poll"):
