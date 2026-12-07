@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import dataclass
 
 from rich.console import Group
 from rich.table import Table
@@ -29,8 +30,43 @@ from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unifi
                      inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
                      wddm_fallback_note, wsl_note)
 
-# Width of the " used / total" label on the VRAM line; e.g. " 14.51 GB / 15.93 GB" is 20.
-USED_LABEL_WIDTH = 21
+# Width of the " used / total" label on the VRAM line; " 999.99 GB / 999.99 GB" is 22, so labels up to 1 TB line up.
+USED_LABEL_WIDTH = 22
+# Widths of the free and shared(RAM) columns after it, at their widest, so a reading going from 9 to 11 GB doesn't
+# move the bar.
+FREE_SLOT_WIDTH = len("   free 999.99 GB")
+SHARED_SLOT_WIDTH = len("   shared(RAM) 999.99 GB")
+
+
+@dataclass(frozen=True)
+class VramLayout:
+    """How the VRAM lines of the GPUs on screen line up (#159): the same prefix width and room for the widest tail
+    any of them has, so the bar, used/total, free and shared(RAM) start in the same columns on every GPU. One GPU on
+    its own gets only the room it needs."""
+    prefix: int = len("VRAM ")
+    free_slot: bool = False  # some GPU shows free: one without it leaves the slot blank before shared(RAM)
+    tail: int = 0
+
+
+def vram_prefix(s: Snapshot) -> str:
+    return ("GPU mem " if unified_platform(s) or (s.backend == "metal" and macos_memory_label(s) != "VRAM")
+            else "VRAM ")
+
+
+def vram_tail(s: Snapshot) -> tuple[float | None, float | None]:
+    """free and shared(RAM) for the end of the VRAM line; None for one that isn't shown."""
+    nv = s.nv
+    free = None
+    if s.vram_used is not None and s.vram_total and s.shared_is_spill and not intel_memory_note(s):
+        nvml_memory = (s.backend == "nvml" or
+                       (s.backend == "wsl" and ((s.adapter and s.adapter.vendor_id == VENDOR_NVIDIA) or
+                                                (nv and nv.source == "NVML"))))
+        free = nv.mem_free if nvml_memory and nv and nv.source == "NVML" else (
+            None if nvml_memory else max(s.vram_total - s.vram_used, 0))
+    shared = s.shared_used if s.shared_used is not None and s.shared_used > 64 << 20 else None
+    return free, shared
+
+
 KIND_STYLE = {
     "LLM": "bold magenta", "decision": "bold orchid", "decision?": "orchid",
     "embedding": "plum2", "speech": "light_sky_blue1", "diffusion": "orchid",
@@ -500,10 +536,11 @@ class GpuTaskManager(App):
             selector.value = selected
         self._clock_chart_label = self._clock_kind(self.snapshots[0])
         devices = []
+        layout = self.vram_layout(self.snapshots)
         for index, snap in enumerate(self.snapshots):
             if len(self.snapshots) > 1:
                 devices.append(Text(f"GPU {index}", style="bold"))
-            devices.append(self.render_device(snap))
+            devices.append(self.render_device(snap, layout))
         if self.system:
             system = self.query_one("#system", Static)
             system.border_title = "System (WSL VM, OS-reported)" if BACKEND == "wsl" else "System (OS-reported)"
@@ -573,7 +610,18 @@ class GpuTaskManager(App):
         top_cpu.append("  ".join(f"{p.name} {p.cpu_pct:.0f}%" for p in busy) if busy else "idle" if rated else "…")
         return Group(ram, cpu, cores, hist, top_ram, top_cpu)
 
-    def render_device(self, s: Snapshot) -> Group:
+    def vram_layout(self, snaps: list[Snapshot]) -> VramLayout:
+        tails = [vram_tail(s) for s in snaps]
+        free_slot = any(free is not None for free, _ in tails)
+
+        def room(free: float | None, shared: float | None) -> int:
+            return ((FREE_SLOT_WIDTH if free is not None or (shared is not None and free_slot) else 0)
+                    + (SHARED_SLOT_WIDTH if shared is not None else 0))
+
+        return VramLayout(prefix=max((len(vram_prefix(s)) for s in snaps), default=len("VRAM ")),
+                          free_slot=free_slot, tail=max((room(*t) for t in tails), default=0))
+
+    def render_device(self, s: Snapshot, layout: VramLayout | None = None) -> Group:
         nv = s.nv
         name = s.adapter.name if s.adapter else (nv.name if nv else "GPU")
         if self.monitoring:
@@ -599,26 +647,26 @@ class GpuTaskManager(App):
         parts = [(v * scale, KIND_STYLE.get(k, "white")) for k, v in order] if s.vram_used is not None else []
         other = max(s.vram_used - attributed * scale, 0) if s.vram_used is not None else 0
         parts.append((other, "grey35"))
-        # free and shared(RAM) go at the end of the VRAM line, after a fixed-width used/total label, so they
-        # sit in the same column on every GPU instead of trailing a legend whose length varies (#159).
+        # free and shared(RAM) go at the end of the VRAM line, after a fixed-width used/total label; the layout
+        # shared by all GPUs on screen puts them in the same column on every GPU (#159).
+        layout = layout or self.vram_layout([s])
+        free, shared = vram_tail(s)
         tail = Text()
-        if s.vram_used is not None and s.vram_total and s.shared_is_spill and not intel_memory_note(s):
-            nvml_memory = (s.backend == "nvml" or
-                           (s.backend == "wsl" and ((s.adapter and s.adapter.vendor_id == VENDOR_NVIDIA) or
-                                                    (nv and nv.source == "NVML"))))
-            free = nv.mem_free if nvml_memory and nv and nv.source == "NVML" else (
-                None if nvml_memory else max(s.vram_total - s.vram_used, 0))
-            if free is not None:
-                tail.append(f"   free {gb(free)}", style="grey62")
-        if s.shared_used is not None and s.shared_used > 64 << 20:
-            tail.append(f"   shared(RAM) {gb(s.shared_used)}", style="yellow")
+        if free is not None:
+            tail.append(f"   free {gb(free)}".ljust(FREE_SLOT_WIDTH) if shared is not None else f"   free {gb(free)}",
+                        style="grey62")
+        elif shared is not None and layout.free_slot:
+            tail.append(" " * FREE_SLOT_WIDTH)  # another GPU shows free here: keep shared(RAM) in its column
+        if shared is not None:
+            tail.append(f"   shared(RAM) {gb(shared)}", style="yellow")
         used_label = gb(s.vram_used) if s.vram_used is not None else "N/A"
         used_text = f" {used_label} / {vram_total_label(s)}"
-        if tail.plain:
+        if layout.tail:
             used_text = used_text.ljust(USED_LABEL_WIDTH)
-        width = max(min(self.size.width - 40 - len(tail.plain), 90), 20)
-        vram = Text("GPU mem " if unified_platform(s) or (s.backend == "metal" and macos_memory_label(s) != "VRAM")
-                    else "VRAM ")
+        # Same for every GPU on screen: it depends on the terminal and the widest tail, not on this GPU's own.
+        width = max(min(self.size.width - 40 - (layout.prefix - len("VRAM ")) - layout.tail, 90), 20)
+        # In a narrow terminal the line is cut with an ellipsis instead of wrapping onto a second row.
+        vram = Text(vram_prefix(s).ljust(layout.prefix), no_wrap=True, overflow="ellipsis")
         vram.append_text(stacked_bar(parts, s.vram_total, width))
         vram.append(used_text, style="bold")
         vram.append_text(tail)

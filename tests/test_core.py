@@ -16,10 +16,11 @@ import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from rich.console import Console
 from rich.table import Table
+from textual.geometry import Size
 from textual.widgets import Footer, Select, Static
 
 from gputaskman import amdsmi
@@ -936,6 +937,67 @@ class MemoryTests(unittest.TestCase):
                         if line.plain.startswith("VRAM "))
             columns.append((vram.index("free "), vram.index("shared(RAM) ")))
         self.assertEqual(columns[0], columns[1])
+
+    def vram_lines(self, *snaps, width=140):
+        # As on screen: one layout for all the GPUs shown together.
+        with patch.object(GpuTaskManager, "size", new_callable=PropertyMock, return_value=Size(width, 40)):
+            app = GpuTaskManager()
+            layout = app.vram_layout(list(snaps))
+            return [next(line for line in app.render_device(s, layout).renderables
+                         if line.plain.startswith(("VRAM ", "GPU mem "))) for s in snaps]
+
+    def test_free_and_shared_line_up_across_gpus_at_a_real_terminal_width(self):
+        # The bar's width must not depend on each GPU's own tail (#159): at a real width, a GPU without
+        # shared(RAM), free values of different lengths and a 100+ GB label still start their columns together.
+        busy, quiet, big = snapshot(), snapshot(), snapshot()
+        quiet.vram_used, quiet.shared_used = 2 * GiB, 0  # free 14.00 GB, no shared(RAM)
+        big.vram_total, big.vram_used = 192 * GiB, 120 * GiB  # " 120.00 GB / 192.00 GB" is 22 wide
+        for width in (140, 200):  # below and above the width where the bar stops growing
+            with self.subTest(width=width):
+                lines = [line.plain for line in self.vram_lines(busy, quiet, big, width=width)]
+                self.assertEqual(len({line.index("free ") for line in lines}), 1, lines)
+                self.assertEqual(lines[0].index("shared(RAM) "), lines[2].index("shared(RAM) "), lines)
+
+    def test_shared_ram_keeps_its_column_when_free_is_unknown(self):
+        known, unknown = snapshot(), snapshot()
+        unknown.backend = "nvml"  # NVML memory without an NVML reading: free isn't shown
+        for width in (140, 200):
+            with self.subTest(width=width):
+                lines = [line.plain for line in self.vram_lines(known, unknown, width=width)]
+                self.assertNotIn("free ", lines[1])
+                self.assertEqual(lines[0].index("shared(RAM) "), lines[1].index("shared(RAM) "), lines)
+
+    def test_one_gpu_only_makes_room_for_the_columns_it_has(self):
+        # On its own, a GPU with free but no shared(RAM) keeps a long bar (room for free only), and one with
+        # shared(RAM) but no free gets no blank free slot in front of it.
+        free_only, shared_only = snapshot(), snapshot()
+        free_only.shared_used = None
+        shared_only.backend = "nvml"  # NVML memory without an NVML reading: no free
+        line = self.vram_lines(free_only, width=120)[0].plain
+        self.assertEqual(line.index(" 10.00 GB /") - len("VRAM "), 120 - 40 - len("   free 999.99 GB"))
+        line = self.vram_lines(shared_only, width=120)[0].plain
+        bar_end = line.index(" 10.00 GB /")
+        self.assertEqual(line.index("   shared(RAM) "), bar_end + 22)  # right after the 22-wide used/total label
+
+    def test_gpus_without_a_tail_or_with_another_label_still_line_up(self):
+        # A discrete GPU next to one that shows neither free nor shared(RAM), and next to an Intel iGPU whose line
+        # says "GPU mem" (Intel Mac): bar, used/total and free start in the same columns.
+        discrete, plain = snapshot(), snapshot()
+        plain.backend, plain.shared_used = "nvml", None  # no free, no shared(RAM)
+        amd, intel = snapshot(), snapshot()
+        for s, adapter in ((amd, Adapter(11, "Radeon Pro 5500M", 0x1002, 8 * GiB, 0, False)),
+                           (intel, Adapter(22, "Intel UHD 630", 0x8086, 4 * GiB, 0, False))):
+            s.backend, s.adapter, s.shared_used = "metal", adapter, None
+        for pair in ((discrete, plain), (amd, intel)):
+            lines = [line.plain for line in self.vram_lines(*pair)]
+            self.assertEqual(len({line.index(" 10.00 GB /") for line in lines}), 1, lines)
+        self.assertTrue(lines[1].startswith("GPU mem "))
+        self.assertEqual(lines[0].index("free "), lines[1].index("free "), lines)
+
+    def test_vram_line_is_cut_not_wrapped_in_a_narrow_terminal(self):
+        line = self.vram_lines(snapshot(), width=80)[0]
+        self.assertTrue(line.no_wrap)
+        self.assertEqual(line.overflow, "ellipsis")
 
     def test_best_vram_keeps_measured_and_inferred_zero_distinct_from_unknown(self):
         gpu = ProcGpu(dedicated=0, inferred=8 * GiB)
