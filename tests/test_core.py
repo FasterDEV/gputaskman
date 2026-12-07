@@ -1892,13 +1892,14 @@ class MultiGpuWeightTests(unittest.TestCase):
     """llama.cpp --tensor-split puts layers on several GPUs; one process then holds VRAM on each of them."""
 
     def view(self, vram: int, other: int, others: int, cmdline: list[str] | None = None, unread: int = 0,
-             **meta) -> LlmView:
+             unknown: int = 0, **meta) -> LlmView:
         model = gguf("qwen3", block_count=2, context_length=4096, **meta)
         model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}  # 30 GiB of weights, more than one GPU holds
         d = ProcDetail(7, "llama-server.exe", cmdline=cmdline or [],
                        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
         with patch("gputaskman.llm.read_gguf", return_value=model):
-            return build_view(d, vram, 0, None, other_gpu_vram=other, other_gpus=others, unread_gpus=unread)
+            return build_view(d, vram, 0, None, other_gpu_vram=other, other_gpus=others, unread_gpus=unread,
+                              unknown_gpus=unknown)
 
     def test_weights_split_across_gpus_are_compared_with_vram_on_all_of_them(self):
         v = self.view(25 * GiB, 26 * GiB, 1)
@@ -1940,6 +1941,7 @@ class MultiGpuWeightTests(unittest.TestCase):
         self.assertEqual(view.call_args.args[1], 25 * GiB)
         self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]),
                          (26 * GiB, 1))
+        self.assertEqual(view.call_args.kwargs["unknown_gpus"], 1)  # the guessed owner: unknown, not zero
 
     def test_integrated_gpu_is_left_out_on_both_sides(self):
         # An iGPU's memory is system RAM: it is neither a peer of a discrete GPU nor split with them.
@@ -1961,7 +1963,7 @@ class MultiGpuWeightTests(unittest.TestCase):
                                    integrated=True, intel=True)], read=True)
         per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: ProcGpu(dedicated=26 * GiB)},
                     5: {7: ProcGpu(dedicated=GiB)}}
-        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (26 * GiB, 1, 0))
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (26 * GiB, 1, 0, 0))
 
     def test_gpus_whose_processes_are_not_read_are_counted_as_unread(self):
         # Native Linux reads AMD and Intel processes (DRM fdinfo) only when one of those GPUs is shown.
@@ -1970,7 +1972,24 @@ class MultiGpuWeightTests(unittest.TestCase):
                       device_id=0x7551, name="AMD Radeon AI PRO R9700", vram_total=32 * GiB, integrated=False)
         c._note_drm_cards([amd], read=False)
         per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}}
-        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1))
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1, 0))
+
+    def test_a_listed_peer_whose_vram_is_not_measured_is_unknown_not_absent(self):
+        # NVML can hide a process's memory, and DRM can't prove a client's buffers private: the process is
+        # listed on that GPU, so it may hold VRAM there. A measured 0 and an unlisted PID hold none.
+        c = two_gpu_llama_collector()
+        hidden = ProcGpu(attributed=False)
+        hidden.available.discard("dedicated")
+        for peer in (ProcGpu(attributed=False), hidden, ProcGpu(attributed=False, inferred=5 * GiB,
+                                                                   inferred_by="consistent")):
+            with self.subTest(peer=peer):
+                per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: peer}}
+                self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 0, 1))
+        no_dedicated = ProcGpu(dedicated=26 * GiB)
+        no_dedicated.available.discard("dedicated")
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: no_dedicated}}, 1, 7), (0, 0, 0, 1))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: ProcGpu()}}, 1, 7), (0, 0, 0, 0))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {8: ProcGpu(attributed=False)}}, 1, 7), (0, 0, 0, 0))
 
     def test_unread_gpus_are_named_when_this_gpu_gets_a_share(self):
         v = self.view(25 * GiB, 26 * GiB, 1, unread=1)
@@ -1982,6 +2001,18 @@ class MultiGpuWeightTests(unittest.TestCase):
         self.assertIn("This process's VRAM on 1 other GPU is not read while this GPU is shown",
                       " ".join(v.notes))
         self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unread=1).notes if "not read" in n])
+
+    def test_unknown_gpus_are_named_when_this_gpu_gets_a_share(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, unknown=1)
+        self.assertIn("This process's VRAM on 1 other GPU is not measured (the driver hides it, or its owner is not "
+                      "proven), so it is unknown, not zero, and the weights check and this GPU's share leave it "
+                      "out.", v.notes)
+
+    def test_unknown_gpus_are_named_when_weights_do_not_fit(self):
+        v = self.view(10 * GiB, 0, 0, unknown=2)
+        self.assertIn("This process's VRAM on 2 other GPUs is not measured (the driver hides it, or its owner is "
+                      "not proven), so it is unknown, not zero, and the weights check leaves it out.", v.notes)
+        self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unknown=1).notes if "not measured" in n])
 
 
 class SharedMemoryPressureTests(unittest.TestCase):

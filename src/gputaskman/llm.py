@@ -856,10 +856,12 @@ def _match_lmstudio(v: LlmView, server: ServerInfo | None, host: ServerInfo | No
 def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | None,
                log_path: str | None = None, host: ServerInfo | None = None, attributed: bool = True,
                server_source: str | None = None, other_gpu_vram: float = 0, other_gpus: int = 0,
-               unread_gpus: int = 0, vram_free: float | None = None, vram_total: float | None = None) -> LlmView:
+               unread_gpus: int = 0, unknown_gpus: int = 0, vram_free: float | None = None,
+               vram_total: float | None = None) -> LlmView:
     """The breakdown of `vram`, this process's memory on one GPU. `other_gpu_vram` is what the same process
     holds (measured) on `other_gpus` other GPUs: a model split across GPUs is compared with all of it.
-    `unread_gpus` other GPUs were not read, so what the process holds there is unknown.
+    `unread_gpus` other GPUs were not read, and on `unknown_gpus` others the process is listed with VRAM
+    that is not measured, so what the process holds there is unknown.
     `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
     v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
                 server_source=(server_source or "process") if server else None)
@@ -968,10 +970,14 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         where = f" on {other_gpus + 1} GPUs" if held != total else ""
         v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(held)} of VRAM{where}: "
                        "partial offload, paging, or placement on another GPU may explain the gap.")
+    left_out = "the weights check and this GPU's share leave" if spread else "the weights check leaves"
     if unread_gpus and (short or spread):
-        left_out = "the weights check and this GPU's share leave" if spread else "the weights check leaves"
         v.notes.append(f"This process's VRAM on {unread_gpus} other GPU{'s' if unread_gpus > 1 else ''} is not "
                        f"read while this GPU is shown, so it is unknown, not zero, and {left_out} it out.")
+    if unknown_gpus and (short or spread):
+        v.notes.append(f"This process's VRAM on {unknown_gpus} other GPU{'s' if unknown_gpus > 1 else ''} is not "
+                       "measured (the driver hides it, or its owner is not proven), so it is unknown, not zero, "
+                       f"and {left_out} it out.")
     kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
     share = ", this GPU's share" if spread else ""
     if spread:  # layers, and the KV cache of each layer, are divided between the GPUs

@@ -784,7 +784,8 @@ estimated share of the weights and KV cache, in proportion to the process's VRAM
 measured placement. An integrated GPU takes no part on either side: its memory is system RAM.
 Native Linux reads AMD and Intel processes only while one of those GPUs is shown, so on an
 NVIDIA GPU's row a note says the process's VRAM on them is unknown whenever the check or the
-share depends on it.
+share depends on it. The same goes for another GPU where the process is listed but its VRAM is not
+measured (the driver hides it, or its owner is inferred): unknown, not zero, and left out.
 Live check on a mixed-vendor Linux laptop (RTX 4050 Laptop GPU through NVML, AMD Phoenix iGPU
 through DRM; CachyOS, kernel 7.3.3): both GPUs got their own header and charts, and the compositor
 had a separate row on each GPU (measured on the NVIDIA one, `n/a` on the iGPU, where it opened

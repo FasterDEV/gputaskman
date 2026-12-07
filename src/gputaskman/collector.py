@@ -639,14 +639,14 @@ class Collector:
             held = 0 if unproven_owner else (
                 (row.gpu.shown_vram or 0) + (0 if snap.shared_is_spill else (row.gpu.shared or 0)))
             # An integrated GPU (where shared memory is not spill) holds system RAM: it is no peer in a split.
-            other_vram, other_gpus, unread = (self._other_gpu_vram(per_luid, luid, row.pid) if snap.shared_is_spill
-                                              else (0, 0, 0))
+            other_vram, other_gpus, unread, unknown = (self._other_gpu_vram(per_luid, luid, row.pid)
+                                                       if snap.shared_is_spill else (0, 0, 0, 0))
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,
                                  server_source="process" if own else "parent" if host else None,
                                  other_gpu_vram=other_vram, other_gpus=other_gpus, unread_gpus=unread,
-                                 vram_free=snap.vram_free, vram_total=snap.vram_total)
+                                 unknown_gpus=unknown, vram_free=snap.vram_free, vram_total=snap.vram_total)
             locked = None if own else self.prober.locked_port(ports, key, kind=kind, origin=own_origin)
             if locked:
                 why = ("rejected the key from the launch arguments" if key else
@@ -666,11 +666,12 @@ class Collector:
         self._integrated_keys = frozenset(c.key for c in cards if c.integrated)
         self._unread_keys = frozenset() if read else frozenset(c.key for c in cards if not c.integrated)
 
-    def _other_gpu_vram(self, per_luid: dict, luid: int, pid: int) -> tuple[int, int, int]:
+    def _other_gpu_vram(self, per_luid: dict, luid: int, pid: int) -> tuple[int, int, int, int]:
         """Measured VRAM the same process holds on the other discrete GPUs, on how many (llama.cpp
-        --tensor-split), and how many other discrete GPUs it can't be read on, so it is unknown there.
-        Inferred owners and an integrated GPU's system memory are not VRAM held here."""
-        total, gpus, unread = 0, 0, 0
+        --tensor-split), how many other discrete GPUs it can't be read on, and on how many it is listed
+        with VRAM that is not measured (hidden by the driver, or an inferred owner): unknown there, not zero.
+        An integrated GPU's system memory is not VRAM held here."""
+        total, gpus, unread, unknown = 0, 0, 0, 0
         for adapter in self.adapters:
             if (adapter.luid == luid or getattr(adapter, "integrated_gpu", False)
                     or adapter.luid in self._integrated_keys):
@@ -679,10 +680,14 @@ class Collector:
                 unread += 1
                 continue
             g = per_luid.get(adapter.luid, {}).get(pid)
-            if g is not None and g.attributed and "dedicated" in g.available and g.dedicated >= MiB:
+            if g is None:
+                continue
+            if not g.attributed or "dedicated" not in g.available:
+                unknown += 1
+            elif g.dedicated >= MiB:
                 total += int(g.dedicated)
                 gpus += 1
-        return total, gpus, unread
+        return total, gpus, unread, unknown
 
     def _add_host_rows(self, snap: Snapshot) -> None:
         """Windows processes on this GPU, plus the WSL VM itself (vmwp.exe: the exact total of Linux VRAM)."""
