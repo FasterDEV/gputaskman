@@ -16,16 +16,17 @@ import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from rich.console import Console
 from rich.table import Table
+from textual.geometry import Size
 from textual.widgets import Footer, Select, Static
 
 from gputaskman import amdsmi
 from gputaskman.amdsmi import AmdSmi, _read_vram_bytes
 from gputaskman.adl import Adl, _Metrics
-from gputaskman.app import GpuTaskManager, explain, spark, stacked_bar
+from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
@@ -34,7 +35,7 @@ from gputaskman.dxgi import Adapter
 from gputaskman.gguf import GgufInfo, merge_split, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
-from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, is_gpu_device,
+from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, gb, is_gpu_device,
                             llama_server_models, lmstudio_models, ollama_models, parse_flags, parse_load_log,
                             probe_server, redact_cmdline)
 from gputaskman.nvml import NvDevice, Nvml
@@ -424,6 +425,12 @@ class DeviceSelectionTests(unittest.TestCase):
         s.adapter = Adapter(2, "AMD GPU", 0x1002, 24 * GiB, 0, False)
         self.assertNotIn("CUDA", to_text(s).splitlines()[0])
         self.assertEqual(to_dict(s)["adapter"]["vendor_id"], 0x1002)
+
+    def test_ai_process_doing_video_keeps_both_kinds(self):
+        teams = ProcDetail(1, "ms-teams.exe", runtimes=["ONNX RT"])
+        self.assertEqual(classify(teams, {"decode": 0.5}), "AI")
+        self.assertEqual(classify(teams, {"decode": 3}), "AI+video")
+        self.assertEqual(classify(ProcDetail(2, "player.exe"), {"decode": 3}), "video")
 
     def test_hip_runtime_is_compute_evidence(self):
         self.assertEqual(classify(ProcDetail(1, "worker.exe", runtimes=["HIP"]), {}), "compute")
@@ -939,6 +946,67 @@ class MemoryTests(unittest.TestCase):
             columns.append((vram.index("free "), vram.index("shared(RAM) ")))
         self.assertEqual(columns[0], columns[1])
 
+    def vram_lines(self, *snaps, width=140):
+        # As on screen: one layout for all the GPUs shown together.
+        with patch.object(GpuTaskManager, "size", new_callable=PropertyMock, return_value=Size(width, 40)):
+            app = GpuTaskManager()
+            layout = app.vram_layout(list(snaps))
+            return [next(line for line in app.render_device(s, layout).renderables
+                         if line.plain.startswith(("VRAM ", "GPU mem "))) for s in snaps]
+
+    def test_free_and_shared_line_up_across_gpus_at_a_real_terminal_width(self):
+        # The bar's width must not depend on each GPU's own tail (#159): at a real width, a GPU without
+        # shared(RAM), free values of different lengths and a 100+ GB label still start their columns together.
+        busy, quiet, big = snapshot(), snapshot(), snapshot()
+        quiet.vram_used, quiet.shared_used = 2 * GiB, 0  # free 14.00 GB, no shared(RAM)
+        big.vram_total, big.vram_used = 192 * GiB, 120 * GiB  # " 120.00 GB / 192.00 GB" is 22 wide
+        for width in (140, 200):  # below and above the width where the bar stops growing
+            with self.subTest(width=width):
+                lines = [line.plain for line in self.vram_lines(busy, quiet, big, width=width)]
+                self.assertEqual(len({line.index("free ") for line in lines}), 1, lines)
+                self.assertEqual(lines[0].index("shared(RAM) "), lines[2].index("shared(RAM) "), lines)
+
+    def test_shared_ram_keeps_its_column_when_free_is_unknown(self):
+        known, unknown = snapshot(), snapshot()
+        unknown.backend = "nvml"  # NVML memory without an NVML reading: free isn't shown
+        for width in (140, 200):
+            with self.subTest(width=width):
+                lines = [line.plain for line in self.vram_lines(known, unknown, width=width)]
+                self.assertNotIn("free ", lines[1])
+                self.assertEqual(lines[0].index("shared(RAM) "), lines[1].index("shared(RAM) "), lines)
+
+    def test_one_gpu_only_makes_room_for_the_columns_it_has(self):
+        # On its own, a GPU with free but no shared(RAM) keeps a long bar (room for free only), and one with
+        # shared(RAM) but no free gets no blank free slot in front of it.
+        free_only, shared_only = snapshot(), snapshot()
+        free_only.shared_used = None
+        shared_only.backend = "nvml"  # NVML memory without an NVML reading: no free
+        line = self.vram_lines(free_only, width=120)[0].plain
+        self.assertEqual(line.index(" 10.00 GB /") - len("VRAM "), 120 - 40 - len("   free 999.99 GB"))
+        line = self.vram_lines(shared_only, width=120)[0].plain
+        bar_end = line.index(" 10.00 GB /")
+        self.assertEqual(line.index("   shared(RAM) "), bar_end + 22)  # right after the 22-wide used/total label
+
+    def test_gpus_without_a_tail_or_with_another_label_still_line_up(self):
+        # A discrete GPU next to one that shows neither free nor shared(RAM), and next to an Intel iGPU whose line
+        # says "GPU mem" (Intel Mac): bar, used/total and free start in the same columns.
+        discrete, plain = snapshot(), snapshot()
+        plain.backend, plain.shared_used = "nvml", None  # no free, no shared(RAM)
+        amd, intel = snapshot(), snapshot()
+        for s, adapter in ((amd, Adapter(11, "Radeon Pro 5500M", 0x1002, 8 * GiB, 0, False)),
+                           (intel, Adapter(22, "Intel UHD 630", 0x8086, 4 * GiB, 0, False))):
+            s.backend, s.adapter, s.shared_used = "metal", adapter, None
+        for pair in ((discrete, plain), (amd, intel)):
+            lines = [line.plain for line in self.vram_lines(*pair)]
+            self.assertEqual(len({line.index(" 10.00 GB /") for line in lines}), 1, lines)
+        self.assertTrue(lines[1].startswith("GPU mem "))
+        self.assertEqual(lines[0].index("free "), lines[1].index("free "), lines)
+
+    def test_vram_line_is_cut_not_wrapped_in_a_narrow_terminal(self):
+        line = self.vram_lines(snapshot(), width=80)[0]
+        self.assertTrue(line.no_wrap)
+        self.assertEqual(line.overflow, "ellipsis")
+
     def test_best_vram_keeps_measured_and_inferred_zero_distinct_from_unknown(self):
         gpu = ProcGpu(dedicated=0, inferred=8 * GiB)
         self.assertEqual(gpu.shown_vram, 0)
@@ -1253,7 +1321,7 @@ class HandyTests(unittest.TestCase):
             handy=HandyEvidence("handy-computer/nemotron/model.gguf", "model.gguf", "loaded",
                                 "2026-11-02T23:01:00+00:00"),
         )
-        self.assertIn("Handy last log (loaded): model.gguf", s.procs[0].inside)
+        self.assertIn("model.gguf (log)", s.procs[0].inside)
         self.assertIn("not current GPU residency", to_text(s))
         self.assertEqual(to_dict(s)["processes"][0]["handy"]["last_event"], "loaded")
 
@@ -1264,13 +1332,13 @@ class HandyTests(unittest.TestCase):
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(last_model=path, last_event="loaded"),
                 )
-                self.assertEqual(last_log.inside, "Handy last log (loaded): whisper.bin")
+                self.assertEqual(last_log.inside, "whisper.bin (log)")
 
                 selected = ProcRow(
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(selected_model=path),
                 )
-                self.assertEqual(selected.inside, "Handy selected (not load proof): whisper.bin")
+                self.assertEqual(selected.inside, "whisper.bin (selected)")
 
 
 class PathArgumentTests(unittest.TestCase):
@@ -2871,6 +2939,15 @@ class LlmWantedTests(unittest.TestCase):
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
+    def test_ai_video_kind_label_uses_both_kind_colors(self):
+        label = kind_label("AI+video")
+        self.assertEqual(label.plain, "AI+video")
+        colors = {label.plain[span.start:span.end]: span.style for span in label.spans}
+        self.assertEqual(colors, {"AI": "medium_purple1", "+": "grey62", "video": "yellow"})
+        colors = {kind_label("compute+3D/game").plain[s.start:s.end]: s.style for s in kind_label("compute+3D/game").spans}
+        self.assertEqual(colors, {"compute": "orange3", "+": "grey62", "3D/game": "green3"})
+        self.assertEqual(kind_label("AI+mystery").style, "")
+
     def setUp(self):
         # These snapshots are NVIDIA/WDDM ones: render them with that backend's charts on every OS (macOS too).
         backend = patch("gputaskman.app.BACKEND", "wddm")
@@ -3371,7 +3448,9 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 app.apply_all([first, second])
                 await pilot.pause()
                 table = app.query_one("#procs")
-                self.assertEqual(table.row_count, 4)
+                self.assertEqual(table.row_count, 5)  # GPU 1 adds an unattributed row: 10 GB used, 5 GB measured
+                self.assertEqual(table.get_cell("~summary-1-0", "GPU").plain, "1")
+                self.assertEqual(table.get_cell("~summary-1-0", "VRAM").plain, "5.00 GB")
                 self.assertEqual(table.get_cell("0:10", "GPU").plain, "0")
                 self.assertEqual(table.get_cell("1:10", "GPU").plain, "1")
                 self.assertEqual(table.get_cell("1:10", "VRAM").plain, "3.00 GB")
@@ -3584,6 +3663,30 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("path-arg (unproven): custom.gguf", text)
                 self.assertIn("path-arg (not proven loaded)", text)
                 self.assertNotIn("on GPU (est)", text)
+
+    async def test_summary_rows_explain_hidden_and_unowned_vram(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(220, 50)) as pilot:
+                s = snapshot()
+                s.vram_used = 11 * GiB
+                s.procs.append(ProcRow(30, "tiny.exe", "graphics", ProcGpu(dedicated=8 * MiB), ProcDetail(30, "tiny.exe")))
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertEqual(table.row_count, 4)
+                hidden, unowned = table.get_row("~summary-0-0"), table.get_row("~summary-0-1")
+                self.assertEqual(hidden[1].plain, "1 small process (hidden)")
+                self.assertEqual(hidden[4].plain, gb(8 * MiB))
+                self.assertEqual(unowned[1].plain, "unattributed (no owner)")
+                self.assertEqual(unowned[4].plain, gb(GiB - 8 * MiB))
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(table.row_count, 4)  # tiny.exe is listed; only the unowned row remains
+                self.assertEqual(table.get_row("~summary-0-0")[1].plain, "unattributed (no owner)")
+                await pilot.press("down", "down", "down")
+                await pilot.pause()
+                self.assertIsNone(app.selected_pid)
 
     async def test_navigation_sort_pause_and_help(self):
         with patch.object(GpuTaskManager, "poll"):

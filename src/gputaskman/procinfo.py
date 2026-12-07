@@ -71,7 +71,7 @@ LLM_NAMES = ("llama-", "llama.", "ollama", "lm studio", "lmstudio", "llmster", "
 # GGUF file kind -> process kind, in display priority order
 MODEL_KINDS = {"LLM": "LLM", "decision model": "decision", "embedding model": "embedding",
                "reranker": "embedding", "speech model": "speech"}
-AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI"}
+AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI", "AI+video"}
 _DECISION_NAME = re.compile(r"(?<![a-z0-9])(?:openjev|laya|julia-1|lev|kev)(?![a-z0-9])", re.I)
 _VLLM_WORKER = re.compile(r"VLLM::(?:EngineCore|Worker(?:_TP[0-9]+)?)")
 MiB = 1 << 20
@@ -633,8 +633,8 @@ def classify(d: ProcDetail, engines: dict[str, float]) -> str:
     if d.foundry_local:
         return "AI"
     video = engines.get("decode", 0) + engines.get("encode", 0) + engines.get("video", 0) > 1
-    if d.is_ai and not video:
-        return "AI"
+    if d.is_ai:
+        return "AI+video" if video else "AI"
     if n in BROWSERS:
         return "browser"
     if video or "NVENC" in d.runtimes:
