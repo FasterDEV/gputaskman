@@ -114,10 +114,13 @@ class GgufInfo:
     @property
     def recurrent_layers(self) -> list[bool] | None:
         """Which layers of a hybrid model are recurrent (linear attention or state space), as llama.cpp reads it:
-        attention.recurrent_layers, one flag a layer, else all but every full_attention_interval-th layer.
-        None when the header has neither; a runtime default for its architecture is not guessed."""
+        attention.recurrent_layers, one flag a layer or one flag for every layer, else all but every
+        full_attention_interval-th layer. None when the header has neither; a runtime default for its architecture
+        is not guessed."""
         n = self.n_layers
         flags = self.meta("attention.recurrent_layers")
+        if isinstance(flags, int) and not isinstance(flags, bool) and flags >= 0 and n > 0:
+            return [bool(flags)] * n  # llama.cpp repeats a uint32 scalar across every layer
         if (isinstance(flags, list) and len(flags) == n > 0
                 and all(isinstance(f, int) for f in flags)):  # bool, uint32 or int32, as llama.cpp loads it
             return [bool(f) for f in flags]

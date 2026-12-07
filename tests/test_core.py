@@ -1664,9 +1664,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(kv(**{"attention.recurrent_layers": [1, 0, 1, 0]}), 64)  # uint32 and int32 arrays load too
         self.assertEqual(kv(full_attention_interval=2), 64)  # the 2nd and 4th layers attend
         self.assertEqual(kv(full_attention_interval=4, **{"attention.recurrent_layers": [False] * 4}), 128)
+        # llama.cpp repeats a scalar across every layer and then ignores full_attention_interval
+        self.assertEqual(kv(full_attention_interval=2, **{"attention.recurrent_layers": 0}), 128)
+        self.assertEqual(kv(**{"attention.recurrent_layers": 1}), 0)
         for unusable in ({"full_attention_interval": 0}, {"full_attention_interval": True},
                          {"attention.recurrent_layers": [True, False]},  # llama.cpp refuses a wrong length
-                         {"attention.recurrent_layers": [0.5] * 4}):
+                         {"attention.recurrent_layers": [0.5] * 4}, {"attention.recurrent_layers": -1},
+                         {"attention.recurrent_layers": True}):  # a scalar loads only as uint32
             with self.subTest(meta=unusable):
                 self.assertEqual(kv(**unusable), 128)  # every layer counts, as without the keys
 
