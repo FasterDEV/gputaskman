@@ -1318,6 +1318,8 @@ has no record of which file is loaded, so the app's installed models are listed 
 For Handy, gputaskman reads the configured `selected_model` and only model-load, streaming-start,
 preview, and unload events from its local log. Settings prove selection; a fresh log event proves
 Handy reported that event after the current process started. Neither proves continuous GPU residency.
+The process table shows the model name tagged `(log)` or `(selected)`; the inspector shows the event
+and its time.
 Log parsing is bounded to the last 512 KiB, cached until the file changes, and ignores transcription
 content. Handy's selected Hugging Face model can live outside its Roaming `models` folder. Handy
 logs in UTC; JSON keeps that UTC timestamp and the TUI/text output show local time.

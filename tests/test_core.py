@@ -1319,7 +1319,7 @@ class HandyTests(unittest.TestCase):
             handy=HandyEvidence("handy-computer/nemotron/model.gguf", "model.gguf", "loaded",
                                 "2026-11-02T23:01:00+00:00"),
         )
-        self.assertIn("Handy last log (loaded): model.gguf", s.procs[0].inside)
+        self.assertIn("model.gguf (log)", s.procs[0].inside)
         self.assertIn("not current GPU residency", to_text(s))
         self.assertEqual(to_dict(s)["processes"][0]["handy"]["last_event"], "loaded")
 
@@ -1330,13 +1330,13 @@ class HandyTests(unittest.TestCase):
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(last_model=path, last_event="loaded"),
                 )
-                self.assertEqual(last_log.inside, "Handy last log (loaded): whisper.bin")
+                self.assertEqual(last_log.inside, "whisper.bin (log)")
 
                 selected = ProcRow(
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(selected_model=path),
                 )
-                self.assertEqual(selected.inside, "Handy selected (not load proof): whisper.bin")
+                self.assertEqual(selected.inside, "whisper.bin (selected)")
 
 
 class PathArgumentTests(unittest.TestCase):
