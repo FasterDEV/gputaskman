@@ -75,6 +75,18 @@ KIND_STYLE = {
     "kernel": "grey50", "system": "grey50", "wsl-vm": "bold spring_green2", "external": "grey50",
 }
 SEG_STYLE = {"weights": "magenta", "kv": "dark_orange", "compute": "yellow", "runtime": "grey58", "unknown": "grey42"}
+
+
+def kind_label(kind: str) -> Text:
+    parts = kind.split("+")
+    if len(parts) > 1 and all(p in KIND_STYLE for p in parts):
+        text = Text()
+        for i, p in enumerate(parts):
+            if i:
+                text.append("+", "grey62")
+            text.append(p, KIND_STYLE[p])
+        return text
+    return Text(kind, style=KIND_STYLE.get(kind, ""))
 SPARK = "▁▂▃▄▅▆▇█"
 
 EXPLAIN = {
@@ -897,7 +909,7 @@ class GpuTaskManager(App):
             t.add_row(
                 Text(r.pid_label, justify="right", style="grey62" if r.host else ""),
                 Text(r.name),
-                Text(r.kind, style=KIND_STYLE.get(r.kind, "")),
+                kind_label(r.kind),
                 Text(" ".join(r.detail.runtimes[:3]), style="grey70"),
                 Text(vram_label(r.gpu), justify="right", style="bold" if r.gpu.attributed else "grey62"), shared, paged,
                 pct(r.gpu.gpu_pct if engines else None),

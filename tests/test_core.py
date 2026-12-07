@@ -26,7 +26,7 @@ from textual.widgets import Footer, Select, Static
 from gputaskman import amdsmi
 from gputaskman.amdsmi import AmdSmi, _read_vram_bytes
 from gputaskman.adl import Adl, _Metrics
-from gputaskman.app import GpuTaskManager, explain, spark, stacked_bar
+from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
@@ -2586,6 +2586,15 @@ class LlmWantedTests(unittest.TestCase):
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
+    def test_ai_video_kind_label_uses_both_kind_colors(self):
+        label = kind_label("AI+video")
+        self.assertEqual(label.plain, "AI+video")
+        colors = {label.plain[span.start:span.end]: span.style for span in label.spans}
+        self.assertEqual(colors, {"AI": "medium_purple1", "+": "grey62", "video": "yellow"})
+        colors = {kind_label("compute+3D/game").plain[s.start:s.end]: s.style for s in kind_label("compute+3D/game").spans}
+        self.assertEqual(colors, {"compute": "orange3", "+": "grey62", "3D/game": "green3"})
+        self.assertEqual(kind_label("AI+mystery").style, "")
+
     def setUp(self):
         # These snapshots are NVIDIA/WDDM ones: render them with that backend's charts on every OS (macOS too).
         backend = patch("gputaskman.app.BACKEND", "wddm")
