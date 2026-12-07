@@ -67,7 +67,7 @@ class GgufInfo:
     def kind(self) -> str:
         """What the file is, from header keys only (most specific first)."""
         t = self.metadata.get("general.type", "model")
-        if self.tensor_bytes and self.ple_bytes == self.tensor_bytes:
+        if self.tensor_bytes and self.ple_bytes == self.tensor_bytes and (not self.split_part or self.split_complete):
             return "per-layer embeddings"  # an external PLE table that llama.cpp loads beside the model
         if self.arch == "clip" or t == "mmproj":
             return "vision projector"
@@ -158,7 +158,7 @@ class GgufInfo:
 
     def gpu_weight_bytes(self, n_gpu_layers: int | None = None) -> int:
         """Bytes llama.cpp would place on the GPU. Input tables (token_embd, per_layer_token_embd) stay on the CPU."""
-        L = self.n_layers or len(self.layer_bytes)
+        L = self.n_layers or (max(self.layer_bytes) + 1 if self.layer_bytes else 0)
         ngl = L + 1 if n_gpu_layers is None or n_gpu_layers < 0 else n_gpu_layers
         first_gpu = max(L - ngl, 0)
         total = sum(b for i, b in self.layer_bytes.items() if i >= first_gpu)

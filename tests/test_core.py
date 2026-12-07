@@ -1809,8 +1809,25 @@ class ModelTests(unittest.TestCase):
             v = build_view(d, 4096, 0, None)
         notes = " ".join(v.notes)
         self.assertIn(f"{os.path.basename(first)} could not be read", notes)
-        self.assertIn("part 1 was not read, so model metadata is unavailable", notes)
-        self.assertEqual((v.models[0].arch, v.models[0].n_layers), ("?", 0))
+        self.assertIn("part 1 was not read, so model metadata", notes)
+        self.assertIn("KV-cache estimate", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers, v.kv_per_token), ("?", 0, None))
+
+    def test_missing_part_one_and_unreadable_later_part_are_both_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parts = [os.path.join(directory, f"m-{i:05d}-of-00003.gguf") for i in (1, 2, 3)]
+            Path(parts[1]).write_bytes(gguf_model({**LLM_META, **split_meta(1, 3, 2)}, [
+                ("blk.16.attn_q.weight", 4096), ("token_embd.weight", 2048)]))
+            Path(parts[2]).write_bytes(b"corrupt")
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(parts[1], os.path.getsize(parts[1]), None, True, ["mapped"])])
+            v = build_view(d, 8192, 0, None)
+        notes = " ".join(v.notes)
+        self.assertIn("Split GGUF: 1 of 3 part files found", notes)
+        self.assertIn(f"{os.path.basename(parts[2])} could not be read", notes)
+        self.assertIn("part 1 was not read, so model metadata", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers, v.models[0].gpu_weight_bytes()), ("?", 0, 4096))
+        self.assertIsNone(v.kv_per_token)
 
     def test_file_that_is_not_a_part_of_the_split_is_noted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2055,15 +2072,77 @@ class MultiGpuWeightTests(unittest.TestCase):
         self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1, 0))
 
     def test_unsampled_discrete_peers_are_counted_as_unread(self):
-        # A TCC peer beside a WDDM GPU, a WDDM peer beside a TCC GPU, or a failed PDH collect leaves the peer
-        # absent from both per_luid and adapters: unknown, not zero. An idle sampled peer appears in adapters.
+        # WDDM with a TCC/MCDM peer, TCC selected, failed/empty PDH, missing/fallback Local Usage,
+        # or a peer absent from per_luid without a measured <1 MiB WDDM adapter total: unread, not empty.
         c = two_gpu_llama_collector()
-        c.adapters = [c.adapters[0], c.adapters[1], c.adapters[2]]  # shown(1), discrete peer(2), iGPU(3)
-        self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
-                                           adapters={1: AdapterGpu()}), (0, 0, 1, 0))
-        self.assertEqual(c._other_gpu_vram({}, 1, 7, adapters={}), (0, 0, 1, 0))
-        self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
-                                           adapters={1: AdapterGpu(), 2: AdapterGpu()}), (0, 0, 0, 0))
+        wddm_a, wddm_b, igpu = c.adapters[0], c.adapters[1], c.adapters[2]
+        tcc_peer = TccAdapter(10, "NVIDIA P102-100", 0x10DE, 10 * GiB, 0, False, (0x04, 0, 0), driver_model="TCC")
+        mcdm_peer = TccAdapter(11, "NVIDIA Compute", 0x10DE, 16 * GiB, 0, False, (0x05, 0, 0), driver_model="MCDM")
+
+        # Failed / empty PDH collect.
+        c.adapters = [wddm_a, wddm_b, igpu]
+        c.adapter = wddm_a
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({}, 1, 7, adapters={}), (0, 0, 1, 0))
+            # Adapter missing from per_luid with unknown or non-zero adapter dedicated total is unread.
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB)}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(), 2: AdapterGpu()}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=12 * GiB)}), (0, 0, 1, 0))
+            # Transient PDH Local Usage failure (only engine counters present while adapter shows VRAM used).
+            engine_only = ProcGpu(available={"engine"})
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {8: engine_only}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=12 * GiB)}), (0, 0, 1, 0))
+            # Only a measured <1 MiB adapter dedicated total proves an omitted WDDM peer is empty.
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=0.0)}), (0, 0, 0, 0))
+
+        # Non-WDDM backend does not assume an adapter omitted from per_luid is empty.
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+
+        # WDDM with TCC/MCDM peers: PDH never covers TCC/MCDM.
+        c.adapters = [wddm_a, tcc_peer, mcdm_peer, igpu]
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         10: AdapterGpu(dedicated=0.0)}), (0, 0, 2, 0))
+
+        # TCC as the selected GPU: TccCounters reads only its own adapter, so every discrete peer is unread.
+        c.adapters = [wddm_a, tcc_peer, mcdm_peer, igpu]
+        c.adapter = tcc_peer
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({10: {7: ProcGpu(dedicated=8 * GiB)}}, 10, 7,
+                                               adapters={10: AdapterGpu(dedicated=8 * GiB)}), (0, 0, 2, 0))
+
+        # Missing or fallback Local Usage counter on WDDM never treats peer as empty or budgets fallback bytes.
+        c.adapters = [wddm_a, wddm_b, igpu]
+        c.adapter = wddm_a
+        c.counters = SimpleNamespace(dedicated_counter_missing=True, fallback_counters=set())
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {}}, 1, 7,
+                                               adapters={2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+        c.counters = SimpleNamespace(dedicated_counter_missing=False, fallback_counters={"dedicated"})
+        fallback_peer = ProcGpu(available=set(), wddm_dedicated_usage=18 * GiB)
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7,
+                                               adapters={2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: fallback_peer}}, 1, 7), (0, 0, 0, 1))
+
+        # NVML process_status failure is unread; unresolved container host_procs on a peer is unknown.
+        c.counters = SimpleNamespace(process_status={2: "NVML compute process list failed"}, host_procs={})
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7), (0, 0, 1, 0))
+        c.counters = SimpleNamespace(process_status={}, host_procs={2: {99: ProcGpu(dedicated=10 * GiB)}})
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7), (0, 0, 0, 1))
 
     def test_a_listed_peer_whose_vram_is_not_measured_is_unknown_not_absent(self):
         # NVML can hide a process's memory, and DRM can't prove a client's buffers private: the process is
@@ -2119,16 +2198,30 @@ class SharedMemoryPressureTests(unittest.TestCase):
         self.assertFalse(note.startswith("!"))
         self.assertIn("2.54 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
         self.assertNotIn("unlikely", note.lower())
+        self.assertIn("pinned or host-visible buffers", note)
+        self.assertIn("counters cannot tell them apart", note)
+
+    def test_significant_shared_memory_with_more_than_ten_percent_free_explains_ambiguity(self):
+        # >10% free VRAM does not rule out overflow (for example a 12 GB allocation cannot fit in 6.8 GB free).
+        (note,) = self.shared_notes(shared=12 * GiB, vram_free=6.8 * GiB, vram_total=32 * GiB)
+        self.assertFalse(note.startswith("!"))
+        self.assertIn("12.00 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+        self.assertNotIn("unlikely", note.lower())
+        self.assertIn("pinned or host-visible buffers", note)
+        self.assertIn("VRAM fallback", note)
         self.assertIn("counters cannot tell them apart", note)
 
     def test_shared_memory_on_a_nearly_full_gpu_is_a_warning(self):
         (note,) = self.shared_notes(vram_free=GiB, vram_total=32 * GiB)
-        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe) and only "
-                                        "1.00 GB of VRAM is free"), note)
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe) with "
+                                        "1.00 GB of VRAM free"), note)
+        self.assertNotIn("full VRAM", note)
+        self.assertIn("pinned or host-visible buffers", note)
 
     def test_unknown_free_vram_keeps_the_warning(self):
         (note,) = self.shared_notes()
         self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe). "), note)
+        self.assertIn("pinned or host-visible buffers", note)
 
     def test_small_shared_memory_needs_no_note(self):
         self.assertEqual(self.shared_notes(100 * MiB, vram_free=GiB, vram_total=32 * GiB), [])
@@ -3049,10 +3142,16 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 async with app.run_test(size=(180, 50)) as pilot:
                     app.apply(snap)
                     await pilot.pause()
-                    tables = [r for r in app.query_one("#inspector", Static).content.renderables
-                              if hasattr(r, "columns")]
+                    renderables = app.query_one("#inspector", Static).content.renderables
+                    tables = [r for r in renderables if hasattr(r, "columns")]
                     headers = [c.header for c in tables[0].columns]
                     self.assertIn(expected, headers)
+                    text = "\n".join(str(r) for r in renderables if not hasattr(r, "columns"))
+                    if other:
+                        self.assertIn("this GPU's share (est.)", text)
+                        self.assertNotIn("on GPU (est)", headers)
+                    else:
+                        self.assertNotIn("all GPUs (est)", headers)
 
     async def test_inspector_displays_buffer_values_only_in_log_history(self):
         snap = snapshot()

@@ -53,6 +53,7 @@ class GgufFileTestCase(unittest.TestCase):
             if size:
                 f.truncate(size)
         st = os.stat(self.path)
+        _read_cached.cache_clear()  # rewrites of one path can keep its size and mtime
         return _read_cached(self.path, st.st_size, st.st_mtime)
 
 
@@ -195,17 +196,54 @@ class SplitModelTests(unittest.TestCase):
     def test_missing_or_unreadable_part_one_does_not_borrow_later_part_metadata(self):
         first = self.part(1, 2, b"not-a-gguf")
         second = self.part(2, 2, gguf_model({**LLM_META, **split_meta(1, 2, 3)}, [
-            ("blk.0.attn_q.weight", 1024), ("token_embd.weight", 512)]))
+            ("blk.16.attn_q.weight", 1024), ("blk.17.attn_q.weight", 1024), ("token_embd.weight", 512)]))
         model = merge_split(read_gguf(second))
         self.assertTrue(model.split_first_missing)
         self.assertEqual(model.split_unreadable, [first])
-        self.assertEqual((model.arch, model.n_layers, model.output_bytes), ("?", 0, 0))
-        self.assertEqual(model.gpu_weight_bytes(), 1024)
+        self.assertEqual((model.arch, model.n_layers, model.quant, model.ctx_train), ("?", 0, "?", None))
+        self.assertIsNone(model.kv_bytes_per_token())
+        self.assertEqual(model.output_bytes, 0)
+        self.assertEqual((model.gpu_weight_bytes(), model.gpu_weight_bytes(0)), (2048, 0))
         os.remove(first)
         missing = merge_split(read_gguf(second))
         self.assertTrue(missing.split_first_missing)
         self.assertEqual(missing.split_unreadable, [])
-        self.assertEqual((missing.arch, missing.n_layers), ("?", 0))
+        self.assertEqual((missing.arch, missing.n_layers, missing.gpu_weight_bytes()), ("?", 0, 2048))
+
+    def test_incomplete_three_part_splits_preserve_partial_tensors_for_missing_and_unreadable_parts(self):
+        # Unreadable part 1 with valid parts 2 and 3: sums both later parts and counts real output.weight,
+        # without borrowing metadata from part 2 or 3.
+        p1 = self.part(1, 3, b"corrupt", "tri1")
+        p2 = self.part(2, 3, gguf_model({**LLM_META, **split_meta(1, 3, 4)}, [
+            ("blk.10.attn_q.weight", 1024), ("token_embd.weight", 512)]), "tri1")
+        p3 = self.part(3, 3, gguf_model(split_meta(2, 3, 4), [
+            ("blk.11.attn_q.weight", 1024), ("output.weight", 256)]), "tri1")
+        model = merge_split(read_gguf(p2))
+        self.assertTrue(model.split_first_missing)
+        self.assertEqual(model.split_unreadable, [p1])
+        self.assertEqual(model.split_parts, [p2, p3])
+        self.assertEqual((model.arch, model.n_layers, model.output_bytes), ("?", 0, 256))
+        self.assertEqual(model.gpu_weight_bytes(), 1024 + 1024 + 256)
+
+        # Valid part 1 with unreadable part 2 and valid part 3: keeps part 1 metadata and partial tensors
+        # from parts 1 and 3, and does not assume tied output while part 2 is unreadable.
+        q1 = self.part(1, 3, gguf_model({**LLM_META, **split_meta(0, 3, 4)}, [
+            ("blk.0.attn_q.weight", 1024), ("token_embd.weight", 512)]), "tri2")
+        q2 = self.part(2, 3, b"corrupt", "tri2")
+        q3 = self.part(3, 3, gguf_model(split_meta(2, 3, 4), [("blk.1.attn_q.weight", 1024)]), "tri2")
+        partial = merge_split(read_gguf(q1))
+        self.assertFalse(partial.split_first_missing)
+        self.assertEqual(partial.split_unreadable, [q2])
+        self.assertEqual(partial.split_parts, [q1, q3])
+        self.assertEqual((partial.arch, partial.n_layers, partial.output_bytes), ("test", 2, 0))
+        self.assertEqual(partial.gpu_weight_bytes(), 2048)
+
+    def test_missing_part_one_with_ple_only_later_part_is_not_classified_as_external_ple(self):
+        second = self.part(2, 2, gguf_model(split_meta(1, 2, 2), [("per_layer_token_embd.weight", 4096)]), "ple")
+        model = merge_split(read_gguf(second))
+        self.assertTrue(model.split_first_missing)
+        self.assertNotEqual(model.kind, "per-layer embeddings")
+        self.assertEqual(model.ple_bytes, 4096)
 
     def test_complete_split_of_a_non_transformer_counts_every_tensor(self):
         # A vision projector's layers are v.blk.N, not blk.N: with every part read, all of it goes up, as from one file.

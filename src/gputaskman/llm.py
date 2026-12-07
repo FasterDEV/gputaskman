@@ -780,13 +780,13 @@ def gb(n: float) -> str:
     return f"{n / MiB:.0f} MB"
 
 
-# A GPU with less free VRAM than this share of its total is nearly full: shared memory may then be spill.
+# A GPU with less free VRAM than this share of its total is under high VRAM utilization, where shared
+# memory is highlighted as a warning (the counter alone cannot distinguish fallback from pinned buffers).
 VRAM_PRESSURE_FREE_FRACTION = 0.10
 
 
 def under_vram_pressure(free: float | None, total: float | None) -> bool:
-    """Whether a GPU is nearly full, so its processes' shared (system RAM) GPU memory may be overflow rather
-    than pinned or host-visible buffers. Unknown free VRAM can't rule that out."""
+    """Whether free VRAM is below the warning threshold (or unknown) for highlighting shared GPU memory."""
     return free is None or not total or free < total * VRAM_PRESSURE_FREE_FRACTION
 
 
@@ -935,7 +935,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                 details.append(f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} left out because "
                                f"{'its' if len(names) == 1 else 'their'} split.no or split.count does not match")
             if g.split_first_missing:
-                details.append("part 1 was not read, so model metadata is unavailable")
+                details.append("part 1 was not read, so model metadata (architecture, layer count, quant, "
+                               "context length, and KV-cache estimate) is unavailable")
             extra = "; " + "; ".join(details) if details else ""
             v.notes.append(f"Split GGUF: {max(len(g.split_parts), 1)} of {g.split_count} part files found next to "
                            f"{os.path.basename(g.path)}{extra}; model size and weights cover only the parts found.")
@@ -1034,15 +1035,16 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                            "sequence, not a per-token KV cache.")
     if shared > 256 * MiB and not under_vram_pressure(vram_free, vram_total):
         v.notes.append(f"{gb(shared)} is in shared GPU memory (system RAM) while {gb(vram_free)} of VRAM is free on "
-                       "this GPU. This may be pinned or host-visible buffers, or overflow; counters cannot tell "
-                       "them apart.")
+                       "this GPU. This may be pinned or host-visible buffers, or VRAM fallback (for example an "
+                       "allocation that did not fit in free VRAM); counters cannot tell them apart.")
     elif shared > 256 * MiB and vram_free is not None:
-        v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe) and only {gb(vram_free)} of "
-                       "VRAM is free on this GPU: this may be fallback from full VRAM, which slows inference. "
-                       "Some of it can be pinned host buffers.")
+        v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe) with {gb(vram_free)} of "
+                       "VRAM free on this GPU. Counters cannot tell pinned or host-visible buffers apart from "
+                       "VRAM fallback; under VRAM pressure, fallback can slow inference.")
     elif shared > 256 * MiB:
         v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe). "
-                       "May include pinned host buffers; under VRAM pressure, fallback can slow inference.")
+                       "Counters cannot tell pinned or host-visible buffers apart from VRAM fallback; "
+                       "under VRAM pressure, fallback can slow inference.")
     if total is not None and total < 64 * MiB and v.models:
         v.notes.append("Model is mapped but almost nothing is in VRAM: CPU inference, or another GPU.")
     for front in (s for s in (server, host) if s and s.kind == "ollama"):

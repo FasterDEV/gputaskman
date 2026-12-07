@@ -662,9 +662,12 @@ class Collector:
 
     def _note_drm_cards(self, cards: list, read: bool) -> None:
         """Remember which DRM cards are integrated GPUs, and, when this collector doesn't read DRM processes
-        (an NVIDIA GPU is shown), which discrete cards it can't see a process's VRAM on."""
+        (an NVIDIA GPU is shown) or a discrete card lacks per-process VRAM counters (radeon), which discrete
+        cards it can't see a process's VRAM on."""
         self._integrated_keys = frozenset(c.key for c in cards if c.integrated)
-        self._unread_keys = frozenset() if read else frozenset(c.key for c in cards if not c.integrated)
+        self._unread_keys = frozenset(
+            c.key for c in cards if not c.integrated and (not read or getattr(c, "driver", None) == "radeon")
+        )
 
     def _other_gpu_vram(self, per_luid: dict, luid: int, pid: int,
                         adapters: dict | None = None) -> tuple[int, int, int, int]:
@@ -673,18 +676,45 @@ class Collector:
         with VRAM that is not measured (hidden by the driver, or an inferred owner): unknown there, not zero.
         An integrated GPU's system memory is not VRAM held here."""
         total, gpus, unread, unknown = 0, 0, 0, 0
-        sampled = set(per_luid) | (set(adapters) if adapters is not None else set())
-        status = getattr(getattr(self, "counters", None), "process_status", None)
+        counters = getattr(self, "counters", None)
+        status = getattr(counters, "process_status", None)
         failed = status if isinstance(status, dict) else {}
+        host_procs = getattr(counters, "host_procs", None)
+        unresolved = host_procs if isinstance(host_procs, dict) else {}
+        dedicated_missing = getattr(counters, "dedicated_counter_missing", False) is True
+        fallbacks = getattr(counters, "fallback_counters", None)
+        dedicated_fallback = isinstance(fallbacks, set) and "dedicated" in fallbacks
+        tcc_selected = isinstance(self.adapter, TccAdapter) or isinstance(counters, TccCounters)
         for adapter in self.adapters:
             if (adapter.luid == luid or getattr(adapter, "integrated_gpu", False)
                     or adapter.luid in self._integrated_keys):
                 continue
-            if adapter.luid in self._unread_keys or adapter.luid not in sampled or adapter.luid in failed:
+            # TccCounters reads only its selected GPU, and Windows PDH never covers TCC/MCDM peers.
+            if (adapter.luid in self._unread_keys or adapter.luid in failed
+                    or tcc_selected or isinstance(adapter, TccAdapter) or dedicated_missing):
                 unread += 1
                 continue
-            g = per_luid.get(adapter.luid, {}).get(pid)
+            peer_adapter = adapters.get(adapter.luid) if adapters is not None else None
+            if adapter.luid not in per_luid:
+                # On WDDM, PDH omits an adapter from per_luid when no process counter matched it; only a
+                # measured < 1 MiB adapter dedicated total from the same sample shows that peer is empty.
+                if (BACKEND == "wddm" and not dedicated_fallback
+                        and peer_adapter is not None
+                        and peer_adapter.dedicated is not None and peer_adapter.dedicated < MiB):
+                    continue
+                unread += 1
+                continue
+            peer_procs = per_luid[adapter.luid]
+            g = peer_procs.get(pid)
             if g is None:
+                if dedicated_fallback:
+                    unread += 1
+                elif (BACKEND == "wddm" and peer_adapter is not None
+                        and peer_adapter.dedicated is not None and peer_adapter.dedicated >= MiB
+                        and not any("dedicated" in p.available for p in peer_procs.values())):
+                    unread += 1
+                elif unresolved.get(adapter.luid):
+                    unknown += 1
                 continue
             if not g.attributed or "dedicated" not in g.available:
                 unknown += 1
