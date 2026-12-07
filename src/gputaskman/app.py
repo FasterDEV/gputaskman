@@ -1050,7 +1050,8 @@ class GpuTaskManager(App):
                 out.append(Text("\n".join(log_buffer_text(record, r.detail.create_time) for record in v.log)))
             if v.models:
                 mt = Table(box=None, padding=(0, 1), show_edge=False, header_style="bold grey70")
-                for col in ("", "model", "arch", "params", "quant", "layers", "train ctx", "on GPU (est)", "evidence", "file"):
+                weight_col = "all GPUs (est)" if v.spread else "on GPU (est)"
+                for col in ("", "model", "arch", "params", "quant", "layers", "train ctx", weight_col, "evidence", "file"):
                     mt.add_column(col)
                 for i, g in enumerate(v.models):
                     f = v.files[i] if i < len(v.files) else None

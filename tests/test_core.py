@@ -1800,6 +1800,18 @@ class ModelTests(unittest.TestCase):
             v = build_view(d, 4096, 0, None)
         self.assertIn("Split GGUF: 1 of 2 part files found", " ".join(v.notes))
 
+    def test_unreadable_part_one_is_noted_without_borrowing_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            Path(first).write_bytes(b"corrupt")
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        notes = " ".join(v.notes)
+        self.assertIn(f"{os.path.basename(first)} could not be read", notes)
+        self.assertIn("part 1 was not read, so model metadata is unavailable", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers), ("?", 0))
+
     def test_file_that_is_not_a_part_of_the_split_is_noted(self):
         with tempfile.TemporaryDirectory() as directory:
             first, second = self.write_qwen4_split(directory)
@@ -2030,7 +2042,7 @@ class MultiGpuWeightTests(unittest.TestCase):
                                    vendor_id=0x8086, device_id=0xA782, name="Intel UHD Graphics", vram_total=0,
                                    integrated=True, intel=True)], read=True)
         per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: ProcGpu(dedicated=26 * GiB)},
-                    5: {7: ProcGpu(dedicated=GiB)}}
+                    4: {}, 5: {7: ProcGpu(dedicated=GiB)}}
         self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (26 * GiB, 1, 0, 0))
 
     def test_gpus_whose_processes_are_not_read_are_counted_as_unread(self):
@@ -2039,8 +2051,19 @@ class MultiGpuWeightTests(unittest.TestCase):
         amd = DrmCard(key=2, pdev="0000:43:00.0", sysfs="/x/card2/device", driver="amdgpu", vendor_id=0x1002,
                       device_id=0x7551, name="AMD Radeon AI PRO R9700", vram_total=32 * GiB, integrated=False)
         c._note_drm_cards([amd], read=False)
-        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}}
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 4: {}}
         self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1, 0))
+
+    def test_unsampled_discrete_peers_are_counted_as_unread(self):
+        # A TCC peer beside a WDDM GPU, a WDDM peer beside a TCC GPU, or a failed PDH collect leaves the peer
+        # absent from both per_luid and adapters: unknown, not zero. An idle sampled peer appears in adapters.
+        c = two_gpu_llama_collector()
+        c.adapters = [c.adapters[0], c.adapters[1], c.adapters[2]]  # shown(1), discrete peer(2), iGPU(3)
+        self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                           adapters={1: AdapterGpu()}), (0, 0, 1, 0))
+        self.assertEqual(c._other_gpu_vram({}, 1, 7, adapters={}), (0, 0, 1, 0))
+        self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                           adapters={1: AdapterGpu(), 2: AdapterGpu()}), (0, 0, 0, 0))
 
     def test_a_listed_peer_whose_vram_is_not_measured_is_unknown_not_absent(self):
         # NVML can hide a process's memory, and DRM can't prove a client's buffers private: the process is
@@ -2051,13 +2074,13 @@ class MultiGpuWeightTests(unittest.TestCase):
         for peer in (ProcGpu(attributed=False), hidden, ProcGpu(attributed=False, inferred=5 * GiB,
                                                                    inferred_by="consistent")):
             with self.subTest(peer=peer):
-                per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: peer}}
+                per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: peer}, 4: {}}
                 self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 0, 1))
         no_dedicated = ProcGpu(dedicated=26 * GiB)
         no_dedicated.available.discard("dedicated")
-        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: no_dedicated}}, 1, 7), (0, 0, 0, 1))
-        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: ProcGpu()}}, 1, 7), (0, 0, 0, 0))
-        self.assertEqual(c._other_gpu_vram({1: {}, 2: {8: ProcGpu(attributed=False)}}, 1, 7), (0, 0, 0, 0))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: no_dedicated}, 4: {}}, 1, 7), (0, 0, 0, 1))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: ProcGpu()}, 4: {}}, 1, 7), (0, 0, 0, 0))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {8: ProcGpu(attributed=False)}, 4: {}}, 1, 7), (0, 0, 0, 0))
 
     def test_unread_gpus_are_named_when_this_gpu_gets_a_share(self):
         v = self.view(25 * GiB, 26 * GiB, 1, unread=1)
@@ -2095,6 +2118,8 @@ class SharedMemoryPressureTests(unittest.TestCase):
         (note,) = self.shared_notes(vram_free=6.8 * GiB, vram_total=32 * GiB)
         self.assertFalse(note.startswith("!"))
         self.assertIn("2.54 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+        self.assertNotIn("unlikely", note.lower())
+        self.assertIn("counters cannot tell them apart", note)
 
     def test_shared_memory_on_a_nearly_full_gpu_is_a_warning(self):
         (note,) = self.shared_notes(vram_free=GiB, vram_total=32 * GiB)
@@ -3006,6 +3031,28 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cell.plain, "1.00 GB")
                     self.assertEqual(cell.style == "bold red", red)
                     self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
+
+    async def test_inspector_model_table_labels_all_gpus_when_split(self):
+        model = gguf("qwen3", block_count=2, context_length=4096)
+        model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}
+        for other, expected in ((0, "on GPU (est)"), (26 * GiB, "all GPUs (est)")):
+            with self.subTest(other=other), patch.object(GpuTaskManager, "poll"), \
+                    patch("gputaskman.llm.read_gguf", return_value=model):
+                snap = snapshot()
+                row = snap.procs[0]
+                row.detail = ProcDetail(10, "llama-server.exe",
+                                        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+                row.llm = build_view(row.detail, 25 * GiB, 0, None, other_gpu_vram=other,
+                                     other_gpus=1 if other else 0)
+                app = GpuTaskManager()
+                app.selected_key = "10"
+                async with app.run_test(size=(180, 50)) as pilot:
+                    app.apply(snap)
+                    await pilot.pause()
+                    tables = [r for r in app.query_one("#inspector", Static).content.renderables
+                              if hasattr(r, "columns")]
+                    headers = [c.header for c in tables[0].columns]
+                    self.assertIn(expected, headers)
 
     async def test_inspector_displays_buffer_values_only_in_log_history(self):
         snap = snapshot()

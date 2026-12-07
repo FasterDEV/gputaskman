@@ -50,6 +50,8 @@ class GgufInfo:
     split_parts: list[str] = field(default_factory=list)  # merged split model: the part files read, first part first
     # merged split model: files at a part's path whose split.no or split.count say they are not that part
     split_mismatched: list[str] = field(default_factory=list)
+    split_unreadable: list[str] = field(default_factory=list)  # merged split model: part files whose header failed
+    split_first_missing: bool = False  # merged split model: part 1 (which carries model metadata) was not read
     # (name, elements, bytes) per tensor, so the parts of a split model can be tallied as one
     tensors: list[tuple[str, int, int]] = field(default_factory=list, repr=False, compare=False)
 
@@ -294,11 +296,11 @@ def _read_cached(path: str, size: int, mtime: float) -> GgufInfo:
     for i, (offset, name, n) in enumerate(tensors):
         end = tensors[i + 1][0] if i + 1 < len(tensors) else size - data_start
         info.tensors.append((name, n, max(end - offset, 0)))
-    _tally(info, info.tensors)
+    _tally(info, info.tensors, complete=not info.split_part)
     return info
 
 
-def _tally(info: GgufInfo, tensors: list[tuple[str, int, int]]) -> None:
+def _tally(info: GgufInfo, tensors: list[tuple[str, int, int]], *, complete: bool = True) -> None:
     """Sort tensor bytes into what llama.cpp puts on the GPU (layers, output) and what stays on the CPU."""
     names = set()
     for name, n, nbytes in tensors:
@@ -317,7 +319,7 @@ def _tally(info: GgufInfo, tensors: list[tuple[str, int, int]]) -> None:
             info.output_bytes += nbytes
         else:
             info.other_bytes += nbytes
-    if "output.weight" not in names and info.layer_bytes:
+    if complete and "output.weight" not in names and info.layer_bytes:
         info.output_bytes += info.token_embd_bytes  # tied embeddings: llama.cpp puts a copy on the GPU
 
 
@@ -373,19 +375,29 @@ def merge_split(part: GgufInfo) -> GgufInfo:
 
 @lru_cache(maxsize=16)
 def _merge_cached(parts: tuple[tuple[str, int | None, float | None], ...]) -> GgufInfo | None:
-    found, mismatched = [], []
+    found, mismatched, unreadable = [], [], []
+    first = None
     for number, (path, size, mtime) in enumerate(parts):
         info = _read_cached(path, size, mtime) if size is not None else None
-        if info is None or info.error:
+        if info is None:
+            continue
+        if info.error:
+            unreadable.append(path)
             continue
         if info.metadata.get("split.no") != number or info.split_count != len(parts):
             mismatched.append(path)
             continue
+        if number == 0:
+            first = info
         found.append(info)
     if not found:
         return None
-    model = GgufInfo(path=found[0].path, file_size=sum(i.file_size for i in found), version=found[0].version,
-                     metadata=dict(found[0].metadata), split_parts=[i.path for i in found],
-                     split_mismatched=mismatched)
-    _tally(model, [t for i in found for t in i.tensors])
+    metadata = dict(first.metadata) if first is not None else {"split.count": len(parts)}
+    model = GgufInfo(path=first.path if first is not None else found[0].path,
+                     file_size=sum(i.file_size for i in found),
+                     version=first.version if first is not None else found[0].version,
+                     metadata=metadata, split_parts=[i.path for i in found],
+                     split_mismatched=mismatched, split_unreadable=unreadable,
+                     split_first_missing=first is None)
+    _tally(model, [t for i in found for t in i.tensors], complete=model.split_complete)
     return model

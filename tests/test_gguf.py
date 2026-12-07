@@ -184,6 +184,29 @@ class SplitModelTests(unittest.TestCase):
         self.assertEqual((model.split_parts, model.split_count), ([first], 2))
         self.assertEqual(model.gpu_weight_bytes(), 1024 + 1024 + 256)
 
+    def test_incomplete_split_does_not_add_speculative_tied_output_copy(self):
+        first = self.part(1, 2, gguf_model({**LLM_META, **split_meta(0, 2, 4)}, [
+            ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024), ("token_embd.weight", 512)]))
+        model = merge_split(read_gguf(first))  # part 2 is absent and might hold output.weight
+        self.assertFalse(model.split_complete)
+        self.assertEqual(model.output_bytes, 0)
+        self.assertEqual(model.gpu_weight_bytes(), 2048)
+
+    def test_missing_or_unreadable_part_one_does_not_borrow_later_part_metadata(self):
+        first = self.part(1, 2, b"not-a-gguf")
+        second = self.part(2, 2, gguf_model({**LLM_META, **split_meta(1, 2, 3)}, [
+            ("blk.0.attn_q.weight", 1024), ("token_embd.weight", 512)]))
+        model = merge_split(read_gguf(second))
+        self.assertTrue(model.split_first_missing)
+        self.assertEqual(model.split_unreadable, [first])
+        self.assertEqual((model.arch, model.n_layers, model.output_bytes), ("?", 0, 0))
+        self.assertEqual(model.gpu_weight_bytes(), 1024)
+        os.remove(first)
+        missing = merge_split(read_gguf(second))
+        self.assertTrue(missing.split_first_missing)
+        self.assertEqual(missing.split_unreadable, [])
+        self.assertEqual((missing.arch, missing.n_layers), ("?", 0))
+
     def test_complete_split_of_a_non_transformer_counts_every_tensor(self):
         # A vision projector's layers are v.blk.N, not blk.N: with every part read, all of it goes up, as from one file.
         meta = {"general.architecture": "clip", "general.type": "mmproj"}

@@ -744,6 +744,7 @@ class LlmView:
     kv_per_token: int | None = None
     kv_type: str = "f16"
     n_ctx: int | None = None
+    spread: bool = False  # process holds measured VRAM on other discrete GPUs; segments show this GPU's share
 
     def label(self, i: int) -> str:
         """Best human name for models[i]: model-store name, else GGUF basename/name."""
@@ -925,12 +926,19 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         if g.split_parts:  # the parts the process was seen using, in part order (the numbers are zero-padded)
             v.source_files[i].sort(key=os.path.basename)
         if g.split_part and not g.split_complete:
-            names = [os.path.basename(p) for p in g.split_mismatched]
-            left_out = (f"; {', '.join(names)} {'is' if len(names) == 1 else 'are'} left out because "
-                        f"{'its' if len(names) == 1 else 'their'} split.no or split.count does not match"
-                        if names else "")
+            details = []
+            if g.split_unreadable:
+                bad = [os.path.basename(p) for p in g.split_unreadable]
+                details.append(f"{', '.join(bad)} could not be read")
+            if g.split_mismatched:
+                names = [os.path.basename(p) for p in g.split_mismatched]
+                details.append(f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} left out because "
+                               f"{'its' if len(names) == 1 else 'their'} split.no or split.count does not match")
+            if g.split_first_missing:
+                details.append("part 1 was not read, so model metadata is unavailable")
+            extra = "; " + "; ".join(details) if details else ""
             v.notes.append(f"Split GGUF: {max(len(g.split_parts), 1)} of {g.split_count} part files found next to "
-                           f"{os.path.basename(g.path)}{left_out}; model size and weights cover only the parts found.")
+                           f"{os.path.basename(g.path)}{extra}; model size and weights cover only the parts found.")
 
     if not log_path and v.flags.get("log_file"):
         log_path = target_path(d.pid, v.flags["log_file"])  # --log-file is relative to the server's cwd
@@ -960,6 +968,7 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     weights += sum(g.tensor_bytes for g in v.models if g.kind == "LoRA adapter")
     held = total + int(other_gpu_vram) if total is not None and other_gpus else total
     spread = total is not None and other_gpus > 0 and other_gpu_vram > 0
+    v.spread = spread
     if spread:
         v.notes.append(f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other "
                        f"GPU{'s' if other_gpus > 1 else ''}; model weights are compared with its VRAM on all of "
@@ -1025,8 +1034,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                            "sequence, not a per-token KV cache.")
     if shared > 256 * MiB and not under_vram_pressure(vram_free, vram_total):
         v.notes.append(f"{gb(shared)} is in shared GPU memory (system RAM) while {gb(vram_free)} of VRAM is free on "
-                       "this GPU, so it is unlikely to be overflow: runtimes keep pinned and host-visible "
-                       "buffers there.")
+                       "this GPU. This may be pinned or host-visible buffers, or overflow; counters cannot tell "
+                       "them apart.")
     elif shared > 256 * MiB and vram_free is not None:
         v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe) and only {gb(vram_free)} of "
                        "VRAM is free on this GPU: this may be fallback from full VRAM, which slows inference. "
