@@ -40,6 +40,15 @@ class FakeNvml:
 
     nvmlMemory_v2 = object()
 
+    NVML_ERROR_NOT_SUPPORTED = 3
+    NVML_ERROR_NO_PERMISSION = 4
+    NVML_ERROR_NOT_FOUND = 6
+
+    class NVMLError(Exception):
+        def __init__(self, value):
+            super().__init__(f"NVML error {value}")
+            self.value = value
+
     def __init__(self, compute=(), graphics=(), samples=(), used=4 * GiB):
         self.compute, self.graphics, self.samples, self.used = list(compute), list(graphics), list(samples), used
         self.util_calls = []
@@ -307,7 +316,7 @@ class LinuxCountersTests(unittest.TestCase):
             failed = collector.sample()
             fake.nvmlDeviceGetComputeRunningProcesses = lambda _handle: []
             fake.graphics = []
-            fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=RuntimeError("NVML_ERROR_NOT_FOUND"))
+            fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(fake.NVML_ERROR_NOT_FOUND))
             recovered = collector.sample()
 
         self.assertIsNone(failed.attributed)
@@ -324,6 +333,40 @@ class LinuxCountersTests(unittest.TestCase):
         self.assertIsNone(both_failed.attributed)
         self.assertIn("compute process list", both_failed.counter_status)
         self.assertIn("graphics process list", both_failed.counter_status)
+
+    def test_only_not_found_means_no_engine_activity(self):
+        fake = FakeNvml(compute=[proc(100, GiB)], graphics=[proc(300, GiB)])
+        c = self.counters(fake, wsl=False)
+        with patch.object(linux, "N", fake):
+            fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(fake.NVML_ERROR_NOT_FOUND))
+            quiet, _ = c.sample()
+            for g in quiet[KEY].values():  # nothing ran since the last sample: a measured zero
+                self.assertIn("engine", g.available)
+                self.assertEqual((g.gpu_pct, g.engine_reason), (0.0, ""))
+            for code in (fake.NVML_ERROR_NOT_SUPPORTED, fake.NVML_ERROR_NO_PERMISSION):
+                with self.subTest(code=code):
+                    fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(code))
+                    failed, _ = c.sample()
+                    self.assertEqual(set(failed[KEY]), {100, 300})
+                    for g in failed[KEY].values():  # unknown, not zero; memory is independent of engines
+                        self.assertNotIn("engine", g.available)
+                        self.assertFalse(g.engines)
+                        self.assertIn("NVMLError", g.engine_reason)
+                        self.assertEqual(g.dedicated, GiB)
+            fake.nvmlDeviceGetProcessUtilization = lambda h, since: [sample(100, 40, ts=3)]
+            recovered, _ = c.sample()
+            self.assertIn("engine", recovered[KEY][100].available)
+            self.assertEqual(recovered[KEY][100].engines["compute"], 40)
+            self.assertEqual(recovered[KEY][100].engine_reason, "")
+
+    def test_failed_utilization_is_n_a_in_the_report_not_zero(self):
+        fake = FakeNvml(compute=[proc(100, GiB)])
+        fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(fake.NVML_ERROR_NO_PERMISSION))
+        data = to_dict(self.collect(fake))
+        row = {p["pid"]: p for p in data["processes"]}[100]
+        self.assertIsNone(row["gpu_pct"])
+        self.assertIn("NVMLError", row["engine_unavailable_reason"])
+        self.assertEqual(row["vram_bytes"], GiB)
 
     def test_utilization_for_unlisted_pids_is_ignored(self):
         fake = FakeNvml(compute=[proc(100, GiB)], samples=[sample(555, 50)])
