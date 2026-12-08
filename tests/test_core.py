@@ -1977,6 +1977,7 @@ def two_gpu_llama_collector() -> Collector:
         4: {7: ProcGpu(attributed=False, inferred=5 * GiB, inferred_by="order")},  # a guess, not measured
     }, {1: AdapterGpu(dedicated=25 * GiB, shared=2 * GiB)})
     c.inspector, c.prober = Mock(), Mock()
+    c.inspector.exclusive_ports.return_value = []  # PID 7 can be a real process with parents on Linux
     c.inspector.get.return_value = ProcDetail(
         7, "llama-server.exe", runtimes=["ggml"],
         models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"], kind="LLM")])
